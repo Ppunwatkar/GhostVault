@@ -1,0 +1,5 @@
+# Exact versions pinned so an update can't silently swap in different code.
+# For maximum supply-chain safety, generate hashes with `pip-compile --generate-hashes`
+# and install with `pip install --require-hashes -r requirements.txt`.
+pynacl==1.6.2
+pyperclip==1.11.0   # optional: clipboard support on macOS/Linux

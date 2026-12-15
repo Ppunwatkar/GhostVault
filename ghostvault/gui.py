@@ -1,0 +1,1100 @@
+"""GhostVault desktop window (tkinter: ships with Python, adds no dependencies).
+
+Start it with the installed command `ghostvault-gui` (or `ghostvault gui`),
+never with `python -m` from an untrusted folder (see SECURITY_AUDIT.md, F1).
+
+Privacy rules the window follows:
+* The title bar and every message are identical whichever vault was opened.
+* Nothing is remembered between runs: no recent-files list, no settings file.
+* Locking, minimising, closing or going idle wipes the screen, the clipboard
+  and the in-memory session.
+"""
+
+import sys
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
+
+from . import clipboard, container, generator, hardening, health, totp
+from .cli import safe
+from .vault import Session, create_vault, password_problem
+
+APP_TITLE = "GhostVault"
+DEFAULT_FILE = "vault.bin"
+CLIPBOARD_SECONDS = 20
+REVEAL_SECONDS = 10
+AUTOLOCK_CHOICES = (1, 2, 3, 5, 10, 15)
+DEFAULT_AUTOLOCK_MIN = 3
+
+BG, PANEL, INK, MUTED = "#f3f4f7", "#ffffff", "#1d2330", "#667085"
+ACCENT, ACCENT_DARK, LINE = "#2f6fed", "#2459c4", "#d9dce3"
+DANGER, WARN, OK = "#c0392b", "#b8730a", "#1b8a57"
+STRENGTH_COLOR = {"Very weak": DANGER, "Weak": DANGER, "Reasonable": WARN,
+                  "Strong": OK, "Excellent": OK}
+
+
+def shown(text) -> str:
+    """Single-line text made safe to display (control and invisible
+    formatting characters are replaced by visible escapes)."""
+    return safe(text).replace("\\u000a", " ").replace("\\u000d", " ")
+
+
+def shown_multiline(text) -> str:
+    return "\n".join(safe(line) for line in str(text).replace("\r\n", "\n").split("\n"))
+
+
+def mmss(seconds: int) -> str:
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+# =============================================================== dialogs ==
+
+class Modal(tk.Toplevel):
+    """A dialog that sits on top of the main window. Build it, then .run()."""
+
+    def __init__(self, app, title):
+        super().__init__(app.root, bg=BG, padx=18, pady=16)
+        self.app = app
+        self.title(title)
+        self.transient(app.root)
+        self.resizable(False, False)
+        app.protect(self)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def run(self):
+        self.update_idletasks()
+        r = self.app.root
+        x = r.winfo_rootx() + max(0, (r.winfo_width() - self.winfo_reqwidth()) // 2)
+        y = r.winfo_rooty() + max(0, (r.winfo_height() - self.winfo_reqheight()) // 3)
+        self.geometry(f"+{x}+{y}")
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.wait_window()
+
+    def buttons(self, row, *specs):
+        bar = ttk.Frame(self)
+        bar.grid(row=row, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        for text, cmd, style in specs:
+            ttk.Button(bar, text=text, command=cmd, style=style).pack(side="left", padx=(8, 0))
+        return bar
+
+
+class GeneratorDialog(Modal):
+    """Password / passphrase generator. With `pick`, offers 'Use this'."""
+
+    def __init__(self, app, pick=None):
+        super().__init__(app, "Generator")
+        self.pick = pick
+        self.mode = tk.StringVar(value="password")
+        self.length = tk.IntVar(value=24)
+        self.opts = {k: tk.BooleanVar(value=v) for k, v in
+                     (("lower", True), ("upper", True), ("digits", True),
+                      ("symbols", True), ("lookalikes", False))}
+        self.words = tk.IntVar(value=6)
+        self.sep = tk.StringVar(value="-")
+        self.cap = tk.BooleanVar(value=False)
+        self.num = tk.BooleanVar(value=False)
+        self.result = tk.StringVar()
+        self.note = tk.StringVar()
+
+        top = ttk.Frame(self)
+        top.grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(top, text="Password", value="password", variable=self.mode,
+                        command=self._mode_changed).pack(side="left")
+        ttk.Radiobutton(top, text="Passphrase", value="phrase", variable=self.mode,
+                        command=self._mode_changed).pack(side="left", padx=14)
+
+        out = ttk.Frame(self)
+        out.grid(row=1, column=0, sticky="ew", pady=(10, 2))
+        self.out_entry = ttk.Entry(out, textvariable=self.result, width=46,
+                                   font=app.mono, state="readonly")
+        self.out_entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(out, text="New", command=self.regenerate).pack(side="left", padx=(8, 0))
+        self.strength = ttk.Label(self, textvariable=self.note)
+        self.strength.grid(row=2, column=0, sticky="w", pady=(0, 8))
+
+        self.pw_frame = ttk.Frame(self)
+        ttk.Label(self.pw_frame, text="Length").grid(row=0, column=0, sticky="w")
+        ttk.Scale(self.pw_frame, from_=8, to=64, variable=self.length, length=220,
+                  command=lambda _v: self._slider(self.length)).grid(row=0, column=1, padx=8)
+        self.len_label = ttk.Label(self.pw_frame, width=3)
+        self.len_label.grid(row=0, column=2)
+        for i, (key, text) in enumerate((("lower", "a-z"), ("upper", "A-Z"),
+                                         ("digits", "0-9"), ("symbols", "!@#$"),
+                                         ("lookalikes", "Avoid look-alikes (O 0 l 1 I)"))):
+            ttk.Checkbutton(self.pw_frame, text=text, variable=self.opts[key],
+                            command=self.regenerate).grid(
+                row=1 + i // 2, column=(i % 2) * 2, columnspan=2 if key == "lookalikes" else 1,
+                sticky="w", pady=2)
+
+        self.ph_frame = ttk.Frame(self)
+        ttk.Label(self.ph_frame, text="Words").grid(row=0, column=0, sticky="w")
+        ttk.Scale(self.ph_frame, from_=4, to=12, variable=self.words, length=220,
+                  command=lambda _v: self._slider(self.words)).grid(row=0, column=1, padx=8)
+        self.word_label = ttk.Label(self.ph_frame, width=3)
+        self.word_label.grid(row=0, column=2)
+        ttk.Label(self.ph_frame, text="Separator").grid(row=1, column=0, sticky="w", pady=4)
+        sep = ttk.Combobox(self.ph_frame, textvariable=self.sep, values=("-", " ", ".", "_", ""),
+                           width=4)
+        sep.grid(row=1, column=1, sticky="w", padx=8)
+        sep.bind("<<ComboboxSelected>>", lambda _e: self.regenerate())
+        ttk.Checkbutton(self.ph_frame, text="Capitalise", variable=self.cap,
+                        command=self.regenerate).grid(row=2, column=0, sticky="w")
+        ttk.Checkbutton(self.ph_frame, text="Add a digit", variable=self.num,
+                        command=self.regenerate).grid(row=2, column=1, sticky="w", padx=8)
+
+        specs = [("Copy", self.copy, "TButton")]
+        if pick:
+            specs.append(("Use this", self.use, "Accent.TButton"))
+        specs.append(("Close", self.destroy, "TButton"))
+        self.buttons(5, *specs)
+        self._mode_changed()
+
+    def _slider(self, var):
+        var.set(int(round(float(var.get()))))
+        self.regenerate()
+
+    def _mode_changed(self):
+        self.pw_frame.grid_forget()
+        self.ph_frame.grid_forget()
+        (self.pw_frame if self.mode.get() == "password" else self.ph_frame).grid(
+            row=3, column=0, sticky="w")
+        self.regenerate()
+
+    def regenerate(self):
+        try:
+            if self.mode.get() == "password":
+                n = int(round(float(self.length.get())))
+                self.len_label.config(text=str(n))
+                pw = generator.generate_password(
+                    n, self.opts["lower"].get(), self.opts["upper"].get(),
+                    self.opts["digits"].get(), self.opts["symbols"].get(),
+                    self.opts["lookalikes"].get())
+            else:
+                n = int(round(float(self.words.get())))
+                self.word_label.config(text=str(n))
+                pw = generator.generate_passphrase(n, self.sep.get(), self.cap.get(),
+                                                   self.num.get())
+        except ValueError as exc:
+            self.result.set("")
+            self.note.set(str(exc))
+            self.strength.config(foreground=DANGER)
+            return
+        self.result.set(pw)
+        bits = generator.estimate_bits(pw)
+        label = generator.strength_label(bits)
+        self.note.set(f"{label}  ·  about {int(bits)} bits")
+        self.strength.config(foreground=STRENGTH_COLOR[label])
+
+    def copy(self):
+        if self.result.get():
+            self.app.copy_text(self.result.get(), "Generated password")
+
+    def use(self):
+        if self.result.get() and self.pick:
+            self.pick(self.result.get())
+        self.destroy()
+
+    def destroy(self):
+        self.result.set("")
+        super().destroy()
+
+
+class EntryDialog(Modal):
+    def __init__(self, app, entry=None, group=""):
+        super().__init__(app, "Edit entry" if entry else "New entry")
+        self.entry = entry
+        e = entry or {}
+        self.vars = {
+            "title": tk.StringVar(value=e.get("title", "")),
+            "group": tk.StringVar(value=e.get("group", group or "")),
+            "username": tk.StringVar(value=e.get("username", "")),
+            "password": tk.StringVar(value=e.get("password", "")),
+            "url": tk.StringVar(value=e.get("url", "")),
+            "totp": tk.StringVar(value=e.get("totp", "")),
+        }
+        self.error = tk.StringVar()
+        self.note = tk.StringVar()
+        self.show_pw = tk.BooleanVar(value=False)
+
+        def label(row, text):
+            ttk.Label(self, text=text).grid(row=row, column=0, sticky="ne", padx=(0, 10), pady=5)
+
+        label(0, "Title")
+        self.title_entry = ttk.Entry(self, textvariable=self.vars["title"], width=44)
+        self.title_entry.grid(row=0, column=1, columnspan=2, sticky="ew")
+        label(1, "Folder")
+        ttk.Combobox(self, textvariable=self.vars["group"], width=41,
+                     values=app.session.vault.groups()).grid(row=1, column=1, columnspan=2, sticky="ew")
+        label(2, "Username")
+        ttk.Entry(self, textvariable=self.vars["username"]).grid(row=2, column=1, columnspan=2, sticky="ew")
+        label(3, "Password")
+        self.pw_entry = ttk.Entry(self, textvariable=self.vars["password"], show="•")
+        self.pw_entry.grid(row=3, column=1, sticky="ew")
+        pwbar = ttk.Frame(self)
+        pwbar.grid(row=3, column=2, padx=(8, 0))
+        ttk.Checkbutton(pwbar, text="Show", variable=self.show_pw,
+                        command=self._toggle).pack(side="left")
+        ttk.Button(pwbar, text="Generate…", command=self._generate).pack(side="left", padx=(8, 0))
+        self.strength = ttk.Label(self, textvariable=self.note)
+        self.strength.grid(row=4, column=1, sticky="w")
+        label(5, "Website")
+        ttk.Entry(self, textvariable=self.vars["url"]).grid(row=5, column=1, columnspan=2, sticky="ew")
+        label(6, "One-time code")
+        ttk.Entry(self, textvariable=self.vars["totp"], show="•").grid(row=6, column=1, columnspan=2, sticky="ew")
+        ttk.Label(self, text="Paste the Base32 secret or otpauth:// link (optional)",
+                  foreground=MUTED).grid(row=7, column=1, columnspan=2, sticky="w")
+        label(8, "Notes")
+        self.notes = tk.Text(self, width=44, height=6, wrap="word", relief="solid", bd=1,
+                             highlightthickness=0, font=app.base_font)
+        self.notes.grid(row=8, column=1, columnspan=2, sticky="ew")
+        self.notes.insert("1.0", e.get("notes", ""))
+        ttk.Label(self, textvariable=self.error, foreground=DANGER).grid(
+            row=9, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        self.buttons(10, ("Cancel", self.destroy, "TButton"),
+                     ("Save", self.save, "Accent.TButton"))
+        self.vars["password"].trace_add("write", lambda *_: self._update_strength())
+        self._update_strength()
+        self.title_entry.focus_set()
+        self.bind("<Return>", lambda e: self.save() if e.widget is not self.notes else None)
+
+    def _toggle(self):
+        self.pw_entry.config(show="" if self.show_pw.get() else "•")
+
+    def _generate(self):
+        GeneratorDialog(self.app, pick=lambda pw: self.vars["password"].set(pw)).run()
+
+    def _update_strength(self):
+        pw = self.vars["password"].get()
+        if not pw:
+            self.note.set("")
+            return
+        bits = generator.estimate_bits(pw)
+        label = generator.strength_label(bits)
+        self.note.set(f"{label}  ·  about {int(bits)} bits")
+        self.strength.config(foreground=STRENGTH_COLOR[label])
+
+    def fields(self):
+        f = {k: v.get().strip() if k != "password" else v.get() for k, v in self.vars.items()}
+        f["group"] = "/".join(p.strip() for p in f["group"].split("/") if p.strip())
+        f["notes"] = self.notes.get("1.0", "end-1c")
+        return f
+
+    def save(self):
+        f = self.fields()
+        if not f["title"]:
+            self.error.set("A title is required.")
+            return
+        if f["totp"]:
+            try:
+                totp.parse(f["totp"])
+            except totp.TotpError as exc:
+                self.error.set(str(exc))
+                return
+        if self.app.commit_entry(f, self.entry):
+            self.destroy()
+
+    def destroy(self):
+        self.vars["password"].set("")
+        self.vars["totp"].set("")
+        super().destroy()
+
+
+class HealthDialog(Modal):
+    def __init__(self, app):
+        super().__init__(app, "Vault health")
+        r = health.report(app.session.vault)
+        self.tree = ttk.Treeview(self, show="tree", height=14, selectmode="browse")
+        self.tree.column("#0", width=470)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ttk.Label(self, foreground=MUTED, wraplength=470, text=(
+            "Checked offline, on this device only. 'Weak' is a rough estimate "
+            "of guessing effort; passwords you invented are usually weaker "
+            "than it says.")).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.ids = {}
+
+        def section(key, title, items, fmt):
+            node = self.tree.insert("", "end", text=f"{title} ({len(items)})", open=bool(items))
+            for it in items:
+                iid = self.tree.insert(node, "end", text=fmt(it))
+                self.ids[iid] = it if isinstance(it, dict) else it[0]
+
+        section("weak", "Weak passwords", r["weak"], lambda e: shown(e["title"]))
+        section("reused", "Reused passwords", r["reused"],
+                lambda g: "Shared by: " + ", ".join(shown(e["title"]) for e in g))
+        section("old", "Not changed in over a year", r["old"],
+                lambda e: f"{shown(e['title'])}  ·  {time.strftime('%Y-%m-%d', time.localtime(e['modified']))}")
+        section("missing", "No password stored", r["missing"], lambda e: shown(e["title"]))
+        self.summary = r
+        self.tree.bind("<Double-1>", self._go)
+        self.buttons(2, ("Close", self.destroy, "TButton"))
+
+    def _go(self, _e):
+        sel = self.tree.selection()
+        if sel and sel[0] in self.ids:
+            self.app.select_entry(self.ids[sel[0]]["id"])
+            self.destroy()
+
+
+class HistoryDialog(Modal):
+    def __init__(self, app, entry):
+        super().__init__(app, "Previous passwords")
+        self.entry = entry
+        self.tree = ttk.Treeview(self, columns=("when", "pw"), show="headings", height=8)
+        self.tree.heading("when", text="Replaced on")
+        self.tree.heading("pw", text="Password")
+        self.tree.column("when", width=160)
+        self.tree.column("pw", width=200)
+        for i, h in enumerate(entry["history"]):
+            self.tree.insert("", "end", iid=str(i), values=(
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(h["until"])), "••••••••"))
+        if not entry["history"]:
+            self.tree.insert("", "end", values=("No previous passwords", ""))
+        self.tree.grid(row=0, column=0)
+        self.buttons(1, ("Copy selected", self.copy, "TButton"),
+                     ("Close", self.destroy, "TButton"))
+
+    def copy(self):
+        sel = self.tree.selection()
+        if sel and sel[0].isdigit():
+            self.app.copy_text(self.entry["history"][int(sel[0])]["password"], "Old password")
+
+
+class NewVaultDialog(Modal):
+    def __init__(self, app, path):
+        super().__init__(app, "Create a vault file")
+        self.path = tk.StringVar(value=path)
+        self.pw1, self.pw2 = tk.StringVar(), tk.StringVar()
+        self.want_decoy = tk.BooleanVar(value=True)
+        self.d1, self.d2 = tk.StringVar(), tk.StringVar()
+        self.error = tk.StringVar()
+        ttk.Label(self, text="File").grid(row=0, column=0, sticky="e", padx=(0, 10), pady=4)
+        ttk.Entry(self, textvariable=self.path, width=38).grid(row=0, column=1, sticky="ew")
+        ttk.Button(self, text="Browse…", command=self._browse).grid(row=0, column=2, padx=(8, 0))
+        for i, (text, var) in enumerate((("Master password", self.pw1), ("Repeat", self.pw2)), 1):
+            ttk.Label(self, text=text).grid(row=i, column=0, sticky="e", padx=(0, 10), pady=4)
+            ttk.Entry(self, textvariable=var, show="•").grid(row=i, column=1, sticky="ew")
+        ttk.Checkbutton(self, text="Also create a decoy vault (a second password that opens "
+                        "a believable, low-value vault)", variable=self.want_decoy,
+                        command=self._decoy_toggle).grid(row=3, column=0, columnspan=3,
+                                                         sticky="w", pady=(12, 2))
+        self.decoy_widgets = []
+        for i, (text, var) in enumerate((("Decoy password", self.d1), ("Repeat", self.d2)), 4):
+            lab = ttk.Label(self, text=text)
+            lab.grid(row=i, column=0, sticky="e", padx=(0, 10), pady=4)
+            ent = ttk.Entry(self, textvariable=var, show="•")
+            ent.grid(row=i, column=1, sticky="ew")
+            self.decoy_widgets += [lab, ent]
+        ttk.Label(self, textvariable=self.error, foreground=DANGER, wraplength=420).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.buttons(7, ("Cancel", self.destroy, "TButton"),
+                     ("Create", self.create, "Accent.TButton"))
+        self.created = None
+
+    def _decoy_toggle(self):
+        for w in self.decoy_widgets:
+            w.state(["!disabled"] if self.want_decoy.get() else ["disabled"])
+
+    def _browse(self):
+        p = filedialog.asksaveasfilename(parent=self, title="Where should the vault be saved?",
+                                         initialfile=DEFAULT_FILE)
+        if p:
+            self.path.set(p)
+
+    def create(self):
+        path = self.path.get().strip()
+        if not path:
+            self.error.set("Choose where to save the file.")
+            return
+        problem = password_problem(self.pw1.get())
+        if problem:
+            self.error.set(problem)
+            return
+        if self.pw1.get() != self.pw2.get():
+            self.error.set("The master passwords don't match.")
+            return
+        decoy = None
+        if self.want_decoy.get():
+            problem = password_problem(self.d1.get())
+            if problem:
+                self.error.set("Decoy: " + problem)
+                return
+            if self.d1.get() != self.d2.get():
+                self.error.set("The decoy passwords don't match.")
+                return
+            if self.d1.get() == self.pw1.get():
+                self.error.set("The decoy password must differ from the master password.")
+                return
+            decoy = self.d1.get()
+        self.error.set("Deriving keys… this takes a moment by design.")
+        self.update_idletasks()
+        try:
+            container.create_empty(path)
+        except (container.ContainerError, OSError) as exc:
+            self.error.set(str(exc))
+            return
+        try:
+            create_vault(path, self.pw1.get())
+            if decoy:
+                create_vault(path, decoy, known_passwords=[self.pw1.get()])
+        except BaseException:
+            import os
+            os.remove(path)
+            raise
+        self.created = path
+        self.destroy()
+
+    def destroy(self):
+        for v in (self.pw1, self.pw2, self.d1, self.d2):
+            v.set("")
+        super().destroy()
+
+
+# ================================================================== app ==
+
+class App:
+    def __init__(self, root, path=None):
+        self.root = root
+        self.session = None
+        self.path = path or DEFAULT_FILE
+        self.autolock_min = tk.IntVar(value=DEFAULT_AUTOLOCK_MIN)
+        self.hide_capture = tk.BooleanVar(value=sys.platform == "win32")
+        self.last_activity = time.monotonic()
+        self.clip_deadline = None
+        self.reveal_deadline = None
+        self.revealed = False
+        self.current = None            # entry being shown in the detail pane
+        self.group_filter = None
+        self.status_text = ""
+        self._tick_job = None
+        self._closed = False
+
+        root.title(APP_TITLE)          # never changes, whichever vault is open
+        root.geometry("1140x660")
+        root.minsize(1000, 560)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        self._fonts_and_styles()
+        clipboard.set_backend(self._tk_clip_set, self._tk_clip_get)
+        for seq in ("<Key>", "<Motion>", "<ButtonPress>"):
+            root.bind_all(seq, self._activity, add="+")
+        root.bind("<Unmap>", self._on_unmap)
+        hardening.no_core_dumps()
+        hardening.install_signal_handlers()
+        hardening.add_cleanup(clipboard.clear_now)
+        self.show_unlock()
+        self._tick()
+
+    # --------------------------------------------------------- plumbing --
+
+    def _fonts_and_styles(self):
+        base = tkfont.nametofont("TkDefaultFont")
+        base.configure(size=10)
+        tkfont.nametofont("TkTextFont").configure(size=10)
+        fam = base.actual("family")
+        self.base_font = base
+        self.mono = tkfont.Font(family="Consolas" if sys.platform == "win32" else "DejaVu Sans Mono",
+                                size=10)
+        self.root.configure(bg=BG)
+        st = ttk.Style(self.root)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", background=BG, foreground=INK, bordercolor=LINE, focuscolor=BG)
+        st.configure("TFrame", background=BG)
+        st.configure("Panel.TFrame", background=PANEL)
+        st.configure("TLabel", background=BG, foreground=INK)
+        st.configure("Panel.TLabel", background=PANEL)
+        st.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=(fam, 9))
+        st.configure("Hero.TLabel", font=(fam, 26, "bold"))
+        st.configure("Sub.TLabel", foreground=MUTED)
+        st.configure("Title.Panel.TLabel", background=PANEL, font=(fam, 16, "bold"))
+        st.configure("Code.Panel.TLabel", background=PANEL, foreground=ACCENT_DARK,
+                     font=(self.mono.actual("family"), 20, "bold"))
+        st.configure("TButton", padding=(10, 5), background="#e8eaf0", bordercolor=LINE)
+        st.map("TButton", background=[("active", "#dcdfe8")])
+        st.configure("Accent.TButton", background=ACCENT, foreground="white", bordercolor=ACCENT)
+        st.map("Accent.TButton", background=[("active", ACCENT_DARK)])
+        st.configure("Flat.TButton", background=PANEL, bordercolor=PANEL, padding=(6, 2))
+        st.map("Flat.TButton", background=[("active", "#eef1f8")])
+        st.configure("Treeview", rowheight=28, background=PANEL, fieldbackground=PANEL,
+                     borderwidth=0)
+        st.configure("Treeview.Heading", font=(fam, 9, "bold"), background="#eceef3",
+                     relief="flat")
+        st.map("Treeview", background=[("selected", ACCENT)],
+               foreground=[("selected", "white")])
+        st.configure("TEntry", fieldbackground="white", padding=4)
+        st.configure("TCombobox", fieldbackground="white", padding=4)
+        st.configure("Horizontal.TProgressbar", troughcolor="#e6e8ee", background=ACCENT,
+                     thickness=5, borderwidth=0)
+
+    def protect(self, win):
+        """Windows: ask the OS to exclude this window from screenshots and
+        screen recordings (works on Windows 10 v2004 and later)."""
+        if sys.platform != "win32" or not self.hide_capture.get():
+            return
+        try:
+            import ctypes
+            win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)  # EXCLUDEFROMCAPTURE
+        except Exception:
+            pass
+
+    def _toggle_capture_protection(self):
+        affinity = 0x11 if self.hide_capture.get() else 0
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, affinity)
+        except Exception:
+            pass
+
+    def _tk_clip_set(self, text):
+        self.root.clipboard_clear()
+        if text:
+            self.root.clipboard_append(text)
+        self.root.update_idletasks()
+
+    def _tk_clip_get(self):
+        try:
+            return self.root.clipboard_get()
+        except tk.TclError:
+            return ""
+
+    def _activity(self, _e=None):
+        self.last_activity = time.monotonic()
+
+    def _on_unmap(self, event):
+        # Minimising locks the vault (KeePassXC does the same).
+        if event.widget is self.root and self.session and self.root.state() == "iconic":
+            self.lock("Locked because the window was minimised.")
+
+    def close(self):
+        """Stop the periodic timer; safe to call more than once."""
+        self._closed = True
+        job, self._tick_job = self._tick_job, None
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    def quit(self):
+        self._wipe()
+        self.close()
+        self.root.destroy()
+
+    def _wipe(self):
+        clipboard.clear_now()
+        if self.session:
+            self.session.lock()
+            self.session = None
+        self.current = None
+
+    # ------------------------------------------------------ periodic tick --
+
+    def _tick(self):
+        try:
+            now = time.monotonic()
+            if self.session:
+                limit = self.autolock_min.get() * 60
+                idle = now - self.last_activity
+                if idle >= limit:
+                    self.lock(f"Locked after {self.autolock_min.get()} min of inactivity.")
+                else:
+                    self._refresh_status(int(limit - idle))
+                    self._refresh_totp()
+                    if self.revealed and self.reveal_deadline and now >= self.reveal_deadline:
+                        self._hide_password()
+            if self.clip_deadline and now >= self.clip_deadline:
+                clipboard.clear_now()
+                self.clip_deadline = None
+                self._set_status("Clipboard cleared.")
+        finally:
+            if not self._closed:
+                self._tick_job = self.root.after(1000, self._tick)
+
+    # --------------------------------------------------------- unlock UI --
+
+    def _clear_window(self):
+        for w in self.root.winfo_children():
+            w.destroy()
+        self.root.config(menu=tk.Menu(self.root))
+
+    def show_unlock(self, message=""):
+        self._clear_window()
+        self.session = None
+        self.pw_var = tk.StringVar()
+        self.path_var = tk.StringVar(value=self.path)
+        self.msg_var = tk.StringVar(value=message)
+        outer = ttk.Frame(self.root)
+        outer.place(relx=0.5, rely=0.46, anchor="center")
+        ttk.Label(outer, text="GhostVault", style="Hero.TLabel").grid(row=0, column=0, columnspan=3)
+        ttk.Label(outer, text="Offline. Encrypted. Nothing leaves this device.",
+                  style="Sub.TLabel").grid(row=1, column=0, columnspan=3, pady=(0, 22))
+        ttk.Label(outer, text="Vault file").grid(row=2, column=0, sticky="w")
+        ttk.Entry(outer, textvariable=self.path_var, width=40).grid(row=3, column=0, columnspan=2,
+                                                                     sticky="ew", pady=(2, 10))
+        ttk.Button(outer, text="Browse…", command=self._browse_open).grid(row=3, column=2, padx=(8, 0))
+        ttk.Label(outer, text="Password").grid(row=4, column=0, sticky="w")
+        self.pw_entry = ttk.Entry(outer, textvariable=self.pw_var, show="•", width=40)
+        self.pw_entry.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 14))
+        ttk.Button(outer, text="Unlock", style="Accent.TButton",
+                   command=self.unlock_clicked).grid(row=5, column=2, padx=(8, 0), pady=(2, 14))
+        ttk.Label(outer, textvariable=self.msg_var, foreground=DANGER, wraplength=400,
+                  justify="center").grid(row=6, column=0, columnspan=3)
+        ttk.Button(outer, text="Create a new vault file…", style="Flat.TButton",
+                   command=self.new_vault).grid(row=7, column=0, columnspan=3, pady=(18, 0))
+        self.pw_entry.focus_set()
+        self.root.bind("<Return>", lambda _e: self.unlock_clicked() if not self.session else None)
+
+    def _browse_open(self):
+        p = filedialog.askopenfilename(parent=self.root, title="Open vault file")
+        if p:
+            self.path_var.set(p)
+
+    def new_vault(self):
+        dlg = NewVaultDialog(self, self.path_var.get() or DEFAULT_FILE)
+        dlg.run()
+        if dlg.created:
+            self.path_var.set(dlg.created)
+            self.msg_var.set("")
+            self.pw_entry.focus_set()
+
+    def unlock_clicked(self):
+        pw = self.pw_var.get()
+        self.pw_var.set("")                        # drop the password immediately
+        self.root.config(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            ok = self.unlock_with(self.path_var.get().strip(), pw)
+        finally:
+            self.root.config(cursor="")
+        if not ok:
+            self.pw_entry.focus_set()
+
+    def unlock_with(self, path, password) -> bool:
+        """Open a vault. Returns False and shows ONE generic message for every
+        failure that involves the password, so a decoy can't be told apart."""
+        self.path = path
+        try:
+            session = Session.open(path, password)
+        except FileNotFoundError:
+            self.msg_var.set("That file was not found.")
+            return False
+        except (container.ContainerError, OSError):
+            session = None
+        if session is None:
+            self.msg_var.set("Could not open the vault.")
+            return False
+        self.session = session
+        hardening.add_cleanup(session.lock)
+        self._activity()
+        self.show_main()
+        return True
+
+    # ----------------------------------------------------------- main UI --
+
+    def show_main(self):
+        self._clear_window()
+        self._build_menu()
+        root = self.root
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self.refresh())
+
+        bar = ttk.Frame(root, padding=(14, 12, 14, 8))
+        bar.pack(fill="x")
+        self.search_entry = ttk.Entry(bar, textvariable=self.search_var, width=34)
+        self.search_entry.pack(side="left")
+        ttk.Label(bar, text="  Search", style="Sub.TLabel").pack(side="left")
+        for text, cmd, style in (("Lock", self.lock, "TButton"),
+                                 ("Health", self.open_health, "TButton"),
+                                 ("Generator", self.open_generator, "TButton"),
+                                 ("+  New entry", self.add_entry, "Accent.TButton")):
+            ttk.Button(bar, text=text, command=cmd, style=style).pack(side="right", padx=(8, 0))
+
+        body = ttk.Frame(root, padding=(14, 0, 14, 0))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        self.groups = ttk.Treeview(body, show="tree", selectmode="browse")
+        self.groups.column("#0", width=170)
+        self.groups.grid(row=0, column=0, sticky="ns", padx=(0, 10))
+        self.groups.bind("<<TreeviewSelect>>", self._group_selected)
+
+        self.tree = ttk.Treeview(body, columns=("user", "group"), selectmode="browse")
+        self.tree.heading("#0", text="Title", anchor="w")
+        self.tree.heading("user", text="Username", anchor="w")
+        self.tree.heading("group", text="Folder", anchor="w")
+        self.tree.column("#0", width=210)
+        self.tree.column("user", width=150)
+        self.tree.column("group", width=110)
+        self.tree.grid(row=0, column=1, sticky="nsew")
+        self.tree.bind("<<TreeviewSelect>>", self._entry_selected)
+        self.tree.bind("<Double-1>", lambda _e: self.edit_entry())
+        self.tree.bind("<Control-c>", lambda _e: self.copy_password())
+        self.tree.bind("<Control-b>", lambda _e: self.copy_username())
+        self.tree.bind("<Delete>", lambda _e: self.delete_entry())
+
+        self._build_detail(body)
+
+        status = ttk.Frame(root, padding=(14, 6))
+        status.pack(fill="x")
+        self.status_var = tk.StringVar()
+        self.lock_var = tk.StringVar()
+        ttk.Label(status, textvariable=self.status_var, style="Sub.TLabel").pack(side="left")
+        ttk.Label(status, textvariable=self.lock_var, style="Sub.TLabel").pack(side="right")
+
+        root.bind("<Control-l>", lambda _e: self.lock())
+        root.bind("<Control-n>", lambda _e: self.add_entry())
+        root.bind("<Control-f>", lambda _e: self.search_entry.focus_set())
+        root.bind("<Return>", lambda _e: None)
+        self.group_filter, self.current = None, None
+        self.refresh_groups()
+        self.refresh()
+        self._set_status(f"{len(self.session.vault.entries)} entries")
+        self.search_entry.focus_set()
+
+    def _build_menu(self):
+        m = tk.Menu(self.root)
+        f = tk.Menu(m, tearoff=0)
+        f.add_command(label="Lock", accelerator="Ctrl+L", command=self.lock)
+        f.add_separator()
+        f.add_command(label="Quit", command=self.quit)
+        m.add_cascade(label="File", menu=f)
+        v = tk.Menu(m, tearoff=0)
+        v.add_command(label="New entry", accelerator="Ctrl+N", command=self.add_entry)
+        v.add_command(label="Generator…", command=self.open_generator)
+        v.add_command(label="Health report…", command=self.open_health)
+        m.add_cascade(label="Vault", menu=v)
+        o = tk.Menu(m, tearoff=0)
+        al = tk.Menu(o, tearoff=0)
+        for n in AUTOLOCK_CHOICES:
+            al.add_radiobutton(label=f"{n} minute{'s' if n > 1 else ''}", value=n,
+                               variable=self.autolock_min)
+        o.add_cascade(label="Auto-lock after", menu=al)
+        o.add_checkbutton(label="Hide window from screenshots (Windows)",
+                          variable=self.hide_capture, command=self._toggle_capture_protection)
+        m.add_cascade(label="Options", menu=o)
+        self.root.config(menu=m)
+
+    def _build_detail(self, body):
+        d = ttk.Frame(body, style="Panel.TFrame", padding=16, width=400)
+        d.grid(row=0, column=2, sticky="ns", padx=(10, 0))
+        d.grid_propagate(False)
+        d.columnconfigure(0, weight=1)
+        self.d = {}
+        self.d["empty"] = ttk.Label(d, text="Select an entry to see its details.",
+                                    style="Muted.TLabel")
+        self.d["empty"].grid(row=0, column=0, sticky="w")
+        panel = ttk.Frame(d, style="Panel.TFrame")
+        panel.columnconfigure(0, weight=1)
+        self.d["panel"] = panel
+        self.d_title = ttk.Label(panel, style="Title.Panel.TLabel", wraplength=300)
+        self.d_title.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.d_group = ttk.Label(panel, style="Muted.TLabel")
+        self.d_group.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        # Each field: a small caption (with its buttons on the same row, to the
+        # right) and the value underneath using the full pane width.
+        def field(row, caption):
+            ttk.Label(panel, text=caption, style="Muted.TLabel").grid(row=row, column=0, sticky="w")
+            val = ttk.Label(panel, style="Panel.TLabel", wraplength=340)
+            val.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            return val
+
+        def small(parent, text, cmd):
+            return ttk.Button(parent, text=text, style="Flat.TButton", width=6, command=cmd)
+
+        self.d_user = field(2, "USERNAME")
+        small(panel, "Copy", self.copy_username).grid(row=2, column=1, sticky="e")
+        self.d_pw = field(4, "PASSWORD")
+        pwb = ttk.Frame(panel, style="Panel.TFrame")
+        pwb.grid(row=4, column=1, sticky="e")
+        self.reveal_btn = small(pwb, "Show", self.toggle_reveal)
+        self.reveal_btn.pack(side="left")
+        small(pwb, "Copy", self.copy_password).pack(side="left")
+        self.d_strength = ttk.Label(panel, style="Muted.TLabel")
+        self.d_strength.grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.d_url = field(7, "WEBSITE")
+        ttk.Label(panel, text="ONE-TIME CODE", style="Muted.TLabel").grid(row=9, column=0, sticky="w")
+        small(panel, "Copy", self.copy_totp).grid(row=9, column=1, sticky="e")
+        self.d_totp = ttk.Label(panel, style="Code.Panel.TLabel")
+        self.d_totp.grid(row=10, column=0, columnspan=2, sticky="w")
+        self.d_totp_bar = ttk.Progressbar(panel, maximum=30, mode="determinate")
+        self.d_totp_bar.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        self.d_notes_cap = ttk.Label(panel, text="NOTES", style="Muted.TLabel")
+        self.d_notes_cap.grid(row=12, column=0, sticky="w")
+        self.d_notes = tk.Text(panel, height=4, width=30, wrap="word", relief="flat", bg=PANEL,
+                               highlightthickness=0, state="disabled", font=self.base_font)
+        self.d_notes.grid(row=13, column=0, columnspan=2, sticky="ew")
+        self.d_meta = ttk.Label(panel, style="Muted.TLabel")
+        self.d_meta.grid(row=14, column=0, columnspan=2, sticky="w", pady=(8, 8))
+        actions = ttk.Frame(panel, style="Panel.TFrame")
+        actions.grid(row=15, column=0, columnspan=2, sticky="w")
+        for text, cmd in (("Edit", self.edit_entry), ("History", self.open_history),
+                          ("Delete", self.delete_entry)):
+            ttk.Button(actions, text=text, width=8, command=cmd).pack(side="left", padx=(0, 6))
+
+    # --------------------------------------------------------- list logic --
+
+    def refresh_groups(self):
+        self.groups.delete(*self.groups.get_children())
+        self.groups.insert("", "end", iid="__all__", text="All entries", open=True)
+        known = self.session.vault.groups()
+        for g in known:
+            parent, _, name = g.rpartition("/")
+            self.groups.insert(parent or "", "end", iid=g, text=name, open=True)
+        if self.group_filter not in known:          # that folder no longer exists
+            self.group_filter = None
+        self.groups.selection_set("__all__" if self.group_filter is None else self.group_filter)
+
+    def _group_selected(self, _e=None):
+        sel = self.groups.selection()
+        if not sel:
+            return
+        new = None if sel[0] == "__all__" else sel[0]
+        if new == self.group_filter:
+            return          # a programmatic re-select: don't rebuild the list and lose the selection
+        self.group_filter = new
+        self.refresh()
+
+    def refresh(self, select=None):
+        if not self.session:
+            return
+        keep = select or (self.current["id"] if self.current else None)
+        hits = self.session.vault.search(self.search_var.get(), self.group_filter)
+        self.tree.delete(*self.tree.get_children())
+        for e in hits:
+            self.tree.insert("", "end", iid=e["id"], text=shown(e["title"]),
+                             values=(shown(e["username"]), shown(e.get("group", ""))))
+        if keep and self.tree.exists(keep):
+            self.tree.selection_set(keep)
+            self.tree.see(keep)
+        else:
+            self.current = None
+            self._show_detail(None)
+
+    def select_entry(self, entry_id):
+        self.search_var.set("")
+        self.group_filter = None
+        self.refresh_groups()
+        self.refresh(select=entry_id)
+
+    def _entry_selected(self, _e=None):
+        sel = self.tree.selection()
+        entry = next((e for e in self.session.vault.entries if e["id"] == sel[0]), None) if sel else None
+        self.current = entry
+        self._show_detail(entry)
+
+    # -------------------------------------------------------- detail pane --
+
+    def _show_detail(self, e):
+        self._hide_password(reset_only=True)
+        if not e:
+            self.d["panel"].grid_forget()
+            self.d["empty"].grid(row=0, column=0, sticky="w")
+            return
+        self.d["empty"].grid_forget()
+        self.d["panel"].grid(row=0, column=0, sticky="nsew")
+        self.d_title.config(text=shown(e["title"]))
+        self.d_group.config(text=shown(e.get("group", "")) or "No folder")
+        self.d_user.config(text=shown(e["username"]) or "—")
+        self.d_pw.config(text="••••••••••••" if e["password"] else "—", font=self.base_font)
+        bits = generator.estimate_bits(e["password"])
+        if e["password"]:
+            label = generator.strength_label(bits)
+            self.d_strength.config(text=f"{label}  ·  about {int(bits)} bits",
+                                   foreground=STRENGTH_COLOR[label])
+        else:
+            self.d_strength.config(text="")
+        self.d_url.config(text=shown(e["url"]) or "—")
+        self.d_notes.config(state="normal")
+        self.d_notes.delete("1.0", "end")
+        self.d_notes.insert("1.0", shown_multiline(e["notes"]) or "—")
+        self.d_notes.config(state="disabled")
+        self.d_meta.config(text="Modified " + time.strftime("%Y-%m-%d %H:%M",
+                                                            time.localtime(e["modified"])))
+        has_totp = bool(e.get("totp"))
+        for w in (self.d_totp, self.d_totp_bar):
+            (w.grid if has_totp else w.grid_remove)()
+        self._refresh_totp()
+
+    def _refresh_totp(self):
+        e = self.current
+        if not e or not e.get("totp"):
+            return
+        try:
+            code, left = totp.current(e["totp"])
+            period = totp.parse(e["totp"])["period"]
+        except totp.TotpError:
+            self.d_totp.config(text="Invalid secret")
+            return
+        self.d_totp.config(text=f"{code[:len(code) // 2]} {code[len(code) // 2:]}")
+        self.d_totp_bar.config(maximum=period, value=left)
+
+    def toggle_reveal(self):
+        if self.revealed:
+            self._hide_password()
+        elif self.current and self.current["password"]:
+            self.revealed = True
+            self.d_pw.config(text=shown(self.current["password"]), font=self.mono)
+            self.reveal_btn.config(text="Hide")
+            self.reveal_deadline = time.monotonic() + REVEAL_SECONDS
+
+    def _hide_password(self, reset_only=False):
+        self.revealed = False
+        self.reveal_deadline = None
+        if not reset_only and self.current:
+            self.d_pw.config(text="••••••••••••" if self.current["password"] else "—",
+                             font=self.base_font)
+        if hasattr(self, "reveal_btn"):
+            try:
+                self.reveal_btn.config(text="Show")
+            except tk.TclError:
+                pass
+
+    # ------------------------------------------------------------ actions --
+
+    def copy_text(self, text, what):
+        try:
+            clipboard.copy_secret(text, None)
+        except clipboard.ClipboardUnavailable as exc:
+            messagebox.showerror(APP_TITLE, f"Could not use the clipboard: {exc}")
+            return
+        self.clip_deadline = time.monotonic() + CLIPBOARD_SECONDS
+        self._set_status(f"{what} copied. The clipboard clears in {CLIPBOARD_SECONDS} s.")
+
+    def copy_password(self):
+        if self.current and self.current["password"]:
+            self.copy_text(self.current["password"], "Password")
+
+    def copy_username(self):
+        if self.current and self.current["username"]:
+            self.copy_text(self.current["username"], "Username")
+
+    def copy_totp(self):
+        if self.current and self.current.get("totp"):
+            try:
+                self.copy_text(totp.current(self.current["totp"])[0], "One-time code")
+            except totp.TotpError:
+                pass
+
+    def add_entry(self):
+        EntryDialog(self, None, group=self.group_filter or "").run()
+
+    def edit_entry(self):
+        if self.current:
+            EntryDialog(self, self.current).run()
+
+    def open_generator(self):
+        GeneratorDialog(self).run()
+
+    def open_health(self):
+        HealthDialog(self).run()
+
+    def open_history(self):
+        if self.current:
+            HistoryDialog(self, self.current).run()
+
+    def delete_entry(self):
+        e = self.current
+        if not e or not messagebox.askyesno(APP_TITLE, f"Delete '{shown(e['title'])}'?"):
+            return
+        entries = self.session.vault.entries
+        idx = entries.index(e)
+        self.session.vault.delete(e)
+        try:
+            self.session.save()
+        except container.ContainerError as exc:
+            entries.insert(idx, e)
+            messagebox.showerror(APP_TITLE, f"Not saved: {exc}")
+            return
+        self.current = None
+        self.refresh_groups()
+        self.refresh()
+        self._set_status("Entry deleted.")
+
+    def commit_entry(self, f, entry=None) -> bool:
+        """Create or update an entry and write it to disk. On failure the
+        in-memory vault is rolled back so it never disagrees with the file."""
+        v = self.session.vault
+        try:
+            if entry is None:
+                target = v.add(f["title"], f["username"], f["password"], f["url"],
+                               f["notes"], f["group"], f["totp"])
+                try:
+                    self.session.save()
+                except container.ContainerError:
+                    v.delete(target)
+                    raise
+            else:
+                before = dict(entry, history=list(entry["history"]))
+                v.update(entry, **f)
+                try:
+                    self.session.save()
+                except container.ContainerError:
+                    entry.clear()
+                    entry.update(before)
+                    raise
+                target = entry
+        except container.ContainerError as exc:
+            messagebox.showerror(APP_TITLE, f"Not saved: {exc}")
+            return False
+        self.group_filter = None
+        self.refresh_groups()
+        self.refresh(select=target["id"])
+        self._set_status("Saved.")
+        return True
+
+    # --------------------------------------------------------------- misc --
+
+    def _set_status(self, text):
+        self.status_text = text
+        if hasattr(self, "status_var") and self.session:
+            try:
+                self.status_var.set(text)
+            except tk.TclError:
+                pass
+
+    def _refresh_status(self, seconds_to_lock):
+        try:
+            self.lock_var.set(f"Auto-lock in {mmss(seconds_to_lock)}")
+            if self.clip_deadline:
+                left = max(0, int(self.clip_deadline - time.monotonic()))
+                self.status_var.set(f"Clipboard clears in {left} s")
+        except tk.TclError:
+            pass
+
+    def lock(self, message="Locked."):
+        """Wipe everything sensitive and return to the unlock screen."""
+        if not isinstance(message, str):
+            message = "Locked."
+        self._hide_password(reset_only=True)
+        self._wipe()
+        self.clip_deadline = None
+        self.show_unlock(message)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        sys.exit(f"Could not open a window: {exc}")
+    App(root, argv[0] if argv else None)
+    root.mainloop()

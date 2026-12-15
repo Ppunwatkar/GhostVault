@@ -1,0 +1,402 @@
+"""GUI tests. They need tkinter and a display (run under `xvfb-run -a pytest`);
+they are skipped automatically if either is missing."""
+
+import os
+import signal
+import time
+import types
+
+import nacl.pwhash
+import pytest
+
+tk = pytest.importorskip("tkinter")
+from tkinter import ttk  # noqa: E402
+
+from ghostvault import clipboard, container, crypto, totp  # noqa: E402
+from ghostvault import gui  # noqa: E402
+from ghostvault.vault import Session, create_vault  # noqa: E402
+
+REAL, DECOY = "real master passphrase", "boring decoy passphrase"
+
+
+@pytest.fixture(autouse=True)
+def fast_kdf(monkeypatch):
+    monkeypatch.setitem(crypto.KDF, "ops", nacl.pwhash.argon2id.OPSLIMIT_MIN)
+    monkeypatch.setitem(crypto.KDF, "mem", nacl.pwhash.argon2id.MEMLIMIT_MIN)
+
+
+@pytest.fixture
+def vault_path(tmp_path):
+    p = str(tmp_path / "vault.bin")
+    container.create_empty(p)
+    create_vault(p, REAL)
+    create_vault(p, DECOY, known_passwords=[REAL])
+    return p
+
+
+@pytest.fixture
+def app(vault_path, monkeypatch):
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display available")
+    saved = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT)}
+    shown_errors = []
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *a, **k: shown_errors.append(a))
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    a = gui.App(root, vault_path)
+    a.errors = shown_errors
+    a._tk_clip_set("")                      # start every test with an empty clipboard
+    root.update()
+    yield a
+    a.close()
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+    for s, h in saved.items():
+        signal.signal(s, h)
+    clipboard._backend = None
+    clipboard._last_secret = None
+
+
+def screen_text(root):
+    """Every piece of text currently shown or held by any widget."""
+    out = []
+
+    def tree_items(tv, parent=""):
+        for iid in tv.get_children(parent):
+            item = tv.item(iid)
+            out.append(str(item["text"]))
+            out.extend(str(v) for v in item["values"])
+            tree_items(tv, iid)
+
+    def walk(w):
+        for opt in ("text",):
+            try:
+                out.append(str(w.cget(opt)))
+            except tk.TclError:
+                pass
+        if isinstance(w, ttk.Treeview):
+            tree_items(w)
+        if isinstance(w, tk.Text):
+            out.append(w.get("1.0", "end"))
+        if isinstance(w, ttk.Entry):
+            out.append(w.get())
+        for c in w.winfo_children():
+            walk(c)
+
+    walk(root)
+    return "\n".join(out)
+
+
+def fields(**kw):
+    base = dict(title="Site", group="", username="", password="", url="", notes="", totp="")
+    base.update(kw)
+    return base
+
+
+# ---------------------------------------------------------------- unlock --
+
+def test_wrong_password_gives_one_generic_message(app, vault_path):
+    assert app.unlock_with(vault_path, "wrong password here") is False
+    assert app.msg_var.get() == "Could not open the vault."
+    assert app.session is None
+
+
+def test_missing_file_message(app, tmp_path):
+    assert app.unlock_with(str(tmp_path / "nope.bin"), REAL) is False
+    assert "not found" in app.msg_var.get()
+
+
+def test_title_is_identical_for_real_and_decoy(app, vault_path):
+    titles = [app.root.title()]
+    assert app.unlock_with(vault_path, REAL)
+    titles.append(app.root.title())
+    app.lock()
+    assert app.unlock_with(vault_path, DECOY)
+    titles.append(app.root.title())
+    assert len(set(titles)) == 1 == len({"GhostVault"})
+
+
+def test_real_and_decoy_show_different_contents(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="RealBank"))
+    app.lock()
+    app.unlock_with(vault_path, DECOY)
+    app.root.update()
+    assert "RealBank" not in screen_text(app.root)
+    app.commit_entry(fields(title="DecoyNetflix"))
+    app.lock()
+    app.unlock_with(vault_path, REAL)
+    text = screen_text(app.root)
+    assert "RealBank" in text and "DecoyNetflix" not in text
+
+
+# ------------------------------------------------------------- entries ----
+
+def test_add_search_and_folders(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    assert app.commit_entry(fields(title="Gmail", group="Personal/Email", username="me"))
+    assert app.commit_entry(fields(title="Slack", group="Work"))
+    app.root.update()
+    assert set(app.tree.get_children()) == {e["id"] for e in app.session.vault.entries}
+    assert {"Personal", "Personal/Email", "Work"} <= set(app.groups.get_children("")) | {
+        c for p in app.groups.get_children("__all__") for c in [p]} | set(
+        app.groups.get_children("Personal"))
+    app.search_var.set("slack")
+    app.root.update()
+    assert [app.tree.item(i)["text"] for i in app.tree.get_children()] == ["Slack"]
+    app.search_var.set("")
+    app.groups.selection_set("Personal")
+    app.root.update()
+    assert [app.tree.item(i)["text"] for i in app.tree.get_children()] == ["Gmail"]
+
+
+def test_entry_is_persisted_to_disk(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="Saved", password="pw-one-two-three"))
+    fresh = Session.open(vault_path, REAL)
+    assert [e["title"] for e in fresh.vault.entries] == ["Saved"]
+
+
+def test_edit_records_history_and_conflict_rolls_back(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="Mail", password="first-password-1"))
+    entry = app.session.vault.entries[0]
+    assert app.commit_entry(fields(title="Mail", password="second-password-2"), entry)
+    assert entry["history"][0]["password"] == "first-password-1"
+
+    other = Session.open(vault_path, REAL)        # a second window changes the vault
+    other.vault.add("Elsewhere")
+    other.save()
+    assert app.commit_entry(fields(title="Renamed", password="third-password-3"), entry) is False
+    assert app.errors, "the user must be told the save failed"
+    assert entry["title"] == "Mail" and entry["password"] == "second-password-2"
+
+
+def test_conflict_on_add_is_rolled_back(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    other = Session.open(vault_path, REAL)
+    other.vault.add("Elsewhere")
+    other.save()
+    assert app.commit_entry(fields(title="Lost")) is False
+    assert app.session.vault.entries == []
+
+
+def test_hostile_text_is_neutralised_on_screen(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="A\x1b]0;x\x07B‮C", url="evil‮.com",
+                            notes="line1\x1b[2Jline2\nline3"))
+    iid = app.tree.get_children()[0]
+    app.tree.selection_set(iid)
+    app.root.update()
+    text = screen_text(app.root)
+    assert "\x1b" not in text and "‮" not in text and "\x07" not in text
+    assert "line3" in text                          # real newlines in notes survive
+
+
+def test_entry_dialog_validation(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    dlg = gui.EntryDialog(app)
+    dlg.save()
+    assert dlg.error.get() == "A title is required."
+    dlg.vars["title"].set("T")
+    dlg.vars["totp"].set("not base32 !!")
+    dlg.save()
+    assert "Base32" in dlg.error.get()
+    dlg.vars["totp"].set("JBSWY3DPEHPK3PXP")
+    dlg.vars["group"].set(" Work / Email ")
+    dlg.save()
+    saved = app.session.vault.entries[0]
+    assert saved["group"] == "Work/Email" and saved["totp"] == "JBSWY3DPEHPK3PXP"
+
+
+def test_totp_code_is_displayed(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="2FA", totp="JBSWY3DPEHPK3PXP"))
+    app.root.update()
+    shown_code = app.d_totp.cget("text").replace(" ", "")
+    now = time.time()
+    assert shown_code in {totp.current("JBSWY3DPEHPK3PXP", now - 1)[0],
+                          totp.current("JBSWY3DPEHPK3PXP", now)[0]}
+
+
+def test_delete_entry(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="Gone"))
+    app.root.update()
+    app.delete_entry()
+    assert app.session.vault.entries == []
+    assert Session.open(vault_path, REAL).vault.entries == []
+
+
+# ------------------------------------------------- locking and clipboard ---
+
+def test_lock_wipes_screen_clipboard_and_session(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="UniqueTitle9731", username="uniqueuser77",
+                            password="UniquePassw0rd!!42", notes="uniquenote55"))
+    app.root.update()
+    app.copy_password()
+    assert app._tk_clip_get() == "UniquePassw0rd!!42"
+    app.toggle_reveal()
+    assert "UniquePassw0rd!!42" in screen_text(app.root)
+    app.lock()
+    app.root.update()
+    text = screen_text(app.root)
+    for secret in ("UniqueTitle9731", "uniqueuser77", "UniquePassw0rd!!42", "uniquenote55"):
+        assert secret not in text
+    assert app._tk_clip_get() == ""
+    assert app.session is None and app.current is None
+
+
+def test_lock_also_destroys_open_dialogs(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="Dlg", password="dialog-secret-777"))
+    entry = app.session.vault.entries[0]
+    dlg = gui.EntryDialog(app, entry)
+    dlg.show_pw.set(True); dlg._toggle()
+    gen = gui.GeneratorDialog(app)
+    app.root.update()
+    assert dlg.winfo_exists() and gen.winfo_exists()
+    app.lock()
+    app.root.update()
+    assert not dlg.winfo_exists() and not gen.winfo_exists()
+    assert "dialog-secret-777" not in screen_text(app.root)
+
+
+def test_clipboard_clears_when_deadline_passes(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="x", password="clipboard-secret-1"))
+    app.root.update()
+    app.copy_password()
+    assert app._tk_clip_get() == "clipboard-secret-1"
+    app.clip_deadline = time.monotonic() - 1
+    app._tick()
+    assert app._tk_clip_get() == ""
+
+
+def test_clipboard_not_wiped_if_user_copied_something_else(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="x", password="clipboard-secret-2"))
+    app.root.update()
+    app.copy_password()
+    app._tk_clip_set("something the user copied later")
+    app.clip_deadline = time.monotonic() - 1
+    app._tick()
+    assert app._tk_clip_get() == "something the user copied later"
+
+
+def test_idle_autolock(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.last_activity -= 10_000
+    app._tick()
+    assert app.session is None and "inactivity" in app.msg_var.get()
+
+
+def test_activity_postpones_autolock(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.last_activity -= app.autolock_min.get() * 60 - 30
+    app._activity()
+    app._tick()
+    assert app.session is not None
+
+
+def test_minimising_locks(app, vault_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    monkeypatch.setattr(app.root, "state", lambda *a: "iconic")
+    app._on_unmap(types.SimpleNamespace(widget=app.root))
+    assert app.session is None and "minimised" in app.msg_var.get()
+
+
+def test_other_widget_unmap_does_not_lock(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app._on_unmap(types.SimpleNamespace(widget=app.tree))
+    assert app.session is not None
+
+
+def test_revealed_password_hides_itself(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="x", password="reveal-me-please-1"))
+    app.root.update()
+    app.toggle_reveal()
+    assert app.d_pw.cget("text") == "reveal-me-please-1"
+    app.reveal_deadline = time.monotonic() - 1
+    app._tick()
+    assert "reveal-me-please-1" not in app.d_pw.cget("text")
+
+
+def test_quit_wipes_clipboard_and_session(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="x", password="quit-secret-123"))
+    app.root.update()
+    app.copy_password()
+    board = app._tk_clip_get
+    app._wipe()
+    assert board() == "" and app.session is None
+
+
+# ---------------------------------------------------------------- dialogs --
+
+def test_new_vault_dialog_rules_and_creation(app, tmp_path):
+    path = str(tmp_path / "fresh.dat")
+    dlg = gui.NewVaultDialog(app, path)
+    dlg.pw1.set("short"); dlg.pw2.set("short")
+    dlg.create()
+    assert "at least" in dlg.error.get() and not os.path.exists(path)
+    dlg.pw1.set(REAL); dlg.pw2.set("different one entirely")
+    dlg.create()
+    assert "match" in dlg.error.get()
+    dlg.pw2.set(REAL); dlg.d1.set(REAL); dlg.d2.set(REAL)
+    dlg.create()
+    assert "differ" in dlg.error.get()
+    dlg.d1.set(DECOY); dlg.d2.set(DECOY)
+    dlg.create()
+    assert os.path.getsize(path) == container.FILE_SIZE
+    assert Session.open(path, REAL) and Session.open(path, DECOY)
+    assert Session.open(path, "not it at all!!") is None
+
+
+def test_new_vault_refuses_to_overwrite(app, vault_path):
+    dlg = gui.NewVaultDialog(app, vault_path)
+    dlg.pw1.set(REAL); dlg.pw2.set(REAL); dlg.want_decoy.set(False)
+    dlg.create()
+    assert "already exists" in dlg.error.get()
+    assert Session.open(vault_path, REAL) is not None
+
+
+def test_generator_dialog(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    dlg = gui.GeneratorDialog(app)
+    first = dlg.result.get()
+    assert len(first) == 24
+    dlg.length.set(40); dlg.regenerate()
+    assert len(dlg.result.get()) == 40
+    for k in ("lower", "upper", "digits", "symbols"):
+        dlg.opts[k].set(False)
+    dlg.regenerate()
+    assert dlg.result.get() == "" and "at least one" in dlg.note.get().lower()
+    dlg.mode.set("phrase"); dlg._mode_changed()
+    assert len(dlg.result.get().split("-")) == 6
+    picked = []
+    dlg2 = gui.GeneratorDialog(app, pick=picked.append)
+    value = dlg2.result.get()
+    dlg2.use()
+    assert picked == [value]
+
+
+def test_health_dialog(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="A", password="abc12345"))
+    app.commit_entry(fields(title="B", password="Xk9$mQ2#vL8@pR4!zN7&"))
+    app.commit_entry(fields(title="C", password="Xk9$mQ2#vL8@pR4!zN7&"))
+    dlg = gui.HealthDialog(app)
+    assert [len(dlg.summary[k]) for k in ("weak", "reused", "old", "missing")] == [1, 1, 0, 0]
+
+
+def test_nothing_is_written_besides_the_vault(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="x", password="some-password-123"))
+    app.lock()
+    assert sorted(os.listdir(os.path.dirname(vault_path))) == ["vault.bin"]
