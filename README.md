@@ -163,8 +163,9 @@ require GhostVault itself to be released under the GPL.
 `ghostvault/data/eff_large_wordlist.txt` is the EFF Long Wordlist, licensed
 CC BY 3.0 US (see `ghostvault/data/WORDLIST_LICENSE.txt`).
 
-GhostVault has no license of its own yet. Pick one (MIT or Apache-2.0 are
-common for personal projects) before you share it publicly.
+GhostVault itself is released under the MIT License (see `LICENSE`). The EFF
+wordlist keeps its own CC BY 3.0 US license, noted above. The software comes
+with no warranty; see "Honest limitations" and SECURITY_AUDIT.md.
 
 ## Roadmap ideas
 
