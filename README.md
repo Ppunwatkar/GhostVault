@@ -42,6 +42,37 @@ Shell commands: `ls`, `show N [reveal]`, `add`, `edit N`, `rm N`,
 `addvault` lives inside the shell on purpose: it never shows up in your
 terminal's command history.
 
+### Recovery kit (Shamir shares)
+
+Forget the master password and the vault is gone, by design. A recovery kit
+splits the **master password** into N shares; any K of them bring it back and
+fewer reveal nothing (3-of-5 by default, up to 10 shares).
+
+```
+ghostvault kit create vault.bin --out /Volumes/USB1     # or use the window: Vault > Recovery kit
+ghostvault kit check  vault.bin                         # do this after creating, and once a year
+ghostvault kit recover vault.bin                        # forgot it: unlocks, then run passwd
+```
+
+In the window: **Vault > Recovery kit…** to make shares, and **Forgot the password? Recover with shares…** on the unlock screen (it can also just test them). After a recovery GhostVault asks you to set a new master password straight away.
+
+Rules that matter: give each share to a different person or place; never keep two together or next to the vault; **changing the master password makes the old shares recover the old password**, so make a new kit (`kit check` tells you if one has gone stale). Share files are plain text, so put them on removable media or print them, and don't leave a folder of them on your main disk. Each share carries a checksum, so a mistyped character is caught on entry.
+
+### Verified backups
+
+```
+ghostvault backup create vault.bin /Volumes/BACKUPDRIVE/gv   # or the window: Backup > Back up now
+ghostvault backup verify /Volumes/BACKUPDRIVE/gv --file vault.bin [--deep]
+ghostvault backup restore /Volumes/BACKUPDRIVE/gv/<backup>.dat vault.bin [--force]
+```
+
+- A backup is the **encrypted file, copied byte for byte**. Making one needs no password.
+- After copying, the backup is **read back from the drive and compared** with the original. If it doesn't match, it is removed and you get an error, never a false "done".
+- The file name carries the time and the first 8 hex digits of its SHA-256, so **bit rot is detected without any extra file**. `verify --deep` goes further and opens each backup with your password (a real restore test).
+- Unchanged vault: no new copy. Rotation keeps the newest 10 verified copies (`--keep N`, minimum 3) and **only ever deletes verified copies GhostVault itself named**: never a damaged one, never your other files.
+- `restore` never overwrites silently: with `--force` the old file is set aside as `.replaced-<time>`, not deleted.
+- It warns if the backup folder is on the same drive as the vault, since that doesn't survive a dead drive.
+
 Tip: give the file a dull name (for example `backup_2024.dat`). Nothing inside
 it identifies it as a vault.
 
@@ -81,7 +112,7 @@ All of it comes from libsodium (PyNaCl). Nothing is home-made.
 Read these before relying on the tool.
 
 1. **Malware on an unlocked machine can still steal secrets.** No vault fixes this. Use hardware security keys for critical accounts.
-2. **Snapshot comparison.** An attacker who has two copies of your file from different times can see which slot changed. It doesn't reveal contents, but it shows which region is active. Keep old backups as safe as the vault itself.
+2. **Snapshot comparison.** An attacker who has two copies of your file from different times can see which slot changed. It doesn't reveal contents, but it shows which region is active. Keep old backups as safe as the vault itself. Every backup is another snapshot, so a stack of them makes this comparison easier: keep the backup drive private.
 3. **Adding a vault later** (`addvault`) requires entering *every* other vault's password. Leave one out and that vault can be overwritten.
 4. **Python can't guarantee memory wiping.** Secrets may stay in RAM or swap until overwritten. Enable encrypted swap or full-disk encryption.
 5. **SSDs keep old blocks.** Old versions of the file may be physically recoverable from the drive. Full-disk encryption covers this.
@@ -91,7 +122,10 @@ Read these before relying on the tool.
 9. **Clipboard (GUI).** On Windows copied secrets are kept out of clipboard history and cloud sync. On macOS/Linux the window uses Tk's plain clipboard, which a clipboard manager may record. Text you select and copy by hand (for example from the notes box) is never auto-cleared.
 10. **The strength estimate is optimistic for passwords a person invented.** It is accurate for generated passwords and passphrases, but a human-made pattern like `Tr0ub4dor&3` scores far higher than a real attacker's guessing would. Treat "Weak" as a firm warning and "Strong" as a hint, not a promise.
 11. **One-time codes live in the same vault as the passwords.** One stolen vault gives up both factors. For your most important accounts keep the code in a separate authenticator or use a hardware key.
-12. The window was tested on Linux (88 automated tests plus a visual check). The **Windows-only parts** (clipboard history exclusion, screenshot protection) follow Microsoft's documented APIs but have not been run on Windows or macOS yet.
+12. The window was tested on Linux (153 automated tests plus a visual check). The **Windows-only parts** (clipboard history exclusion, screenshot protection) follow Microsoft's documented APIs but have not been run on Windows or macOS yet.
+
+13. **Recovery kit:** a dishonest share holder can hand you a wrong share (the shares are not verifiable); the vault check catches it, but not who did it. Anyone who collects K shares has your master password, so choose holders and K with that in mind. A kit protects the password at the moment it was made.
+14. **Backups don't protect against a vault that was already damaged or deleted by mistake before the backup ran**; keep several versions (the default does). A backup is only as private as its drive.
 
 ## Credits and licensing
 
@@ -110,8 +144,6 @@ common for personal projects) before you share it publicly.
 
 ## Roadmap ideas
 
-- Shamir recovery kit (split a recovery key into printable shares)
-- Verified, versioned encrypted backups
 - YubiKey challenge-response as a second unlock factor
 - Lock when the operating system locks the screen
 - Import from a KeePassXC CSV export

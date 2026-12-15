@@ -10,13 +10,15 @@ Privacy rules the window follows:
   and the in-memory session.
 """
 
+import os
 import sys
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
-from . import clipboard, container, generator, hardening, health, totp
+from . import backup, clipboard, container, generator, hardening, health, totp
+from . import kit as kitmod
 from .cli import safe
 from .vault import Session, create_vault, password_problem
 
@@ -454,6 +456,270 @@ class NewVaultDialog(Modal):
         super().destroy()
 
 
+class ChangePasswordDialog(Modal):
+    """Change the master password of the open vault. After a recovery
+    (`recovering=True`) the old password is not asked for: the shares already
+    proved who you are."""
+
+    def __init__(self, app, recovering=False):
+        super().__init__(app, "Change master password")
+        self.recovering = recovering
+        self.old, self.new1, self.new2 = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.error = tk.StringVar()
+        rows = [] if recovering else [("Current password", self.old)]
+        rows += [("New password", self.new1), ("Repeat", self.new2)]
+        if recovering:
+            ttk.Label(self, wraplength=380, text=(
+                "Your vault is open. Choose a new master password now, then make "
+                "a new recovery kit (the old shares only recover the old password)."),
+                ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        for i, (text, var) in enumerate(rows, 1):
+            ttk.Label(self, text=text).grid(row=i, column=0, sticky="e", padx=(0, 10), pady=4)
+            ttk.Entry(self, textvariable=var, show="•", width=34).grid(row=i, column=1)
+        ttk.Label(self, textvariable=self.error, foreground=DANGER, wraplength=380).grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.buttons(10, ("Cancel", self.destroy, "TButton"),
+                     ("Change", self.change, "Accent.TButton"))
+        self.changed = False
+
+    def change(self):
+        s = self.app.session
+        if not self.recovering and not self.app.password_opens_this_vault(self.old.get()):
+            self.error.set("The current password is not right.")
+            return
+        problem = password_problem(self.new1.get())
+        if problem:
+            self.error.set(problem)
+            return
+        if self.new1.get() != self.new2.get():
+            self.error.set("The new passwords don't match.")
+            return
+        self.error.set("Deriving keys… this takes a moment by design.")
+        self.update_idletasks()
+        try:
+            s.change_password(self.new1.get())
+        except (ValueError, container.ContainerError, OSError) as exc:
+            self.error.set(str(exc))
+            return
+        self.changed = True
+        self.destroy()
+
+    def destroy(self):
+        for v in (self.old, self.new1, self.new2):
+            v.set("")
+        super().destroy()
+
+
+class KitDialog(Modal):
+    """Create recovery shares for the open vault's master password."""
+
+    def __init__(self, app):
+        super().__init__(app, "Recovery kit")
+        self.pw, self.error = tk.StringVar(), tk.StringVar()
+        self.k, self.n = tk.IntVar(value=3), tk.IntVar(value=5)
+        self.shares = []
+        self.body = ttk.Frame(self)
+        self.body.grid(row=0, column=0, sticky="nsew")
+        ttk.Label(self.body, wraplength=440, text=(
+            "Split your master password into shares. Any K of the N shares "
+            "bring it back; fewer reveal nothing. Give each to a different "
+            "person or place. If you later change the master password, make a "
+            "new kit.")).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        ttk.Label(self.body, text="Master password").grid(row=1, column=0, sticky="e", padx=(0, 10))
+        ttk.Entry(self.body, textvariable=self.pw, show="•", width=30).grid(row=1, column=1, columnspan=3, sticky="w")
+        ttk.Label(self.body, text="Shares needed (K)").grid(row=2, column=0, sticky="e", padx=(0, 10), pady=8)
+        ttk.Spinbox(self.body, from_=2, to=kitmod.MAX_SHARES, textvariable=self.k, width=4).grid(row=2, column=1, sticky="w")
+        ttk.Label(self.body, text="Shares made (N)").grid(row=2, column=2, sticky="e", padx=(14, 10))
+        ttk.Spinbox(self.body, from_=2, to=kitmod.MAX_SHARES, textvariable=self.n, width=4).grid(row=2, column=3, sticky="w")
+        ttk.Label(self.body, textvariable=self.error, foreground=DANGER, wraplength=440).grid(
+            row=3, column=0, columnspan=4, sticky="w")
+        self.bar = self.buttons(1, ("Cancel", self.destroy, "TButton"),
+                                ("Create shares", self.create, "Accent.TButton"))
+
+    def create(self):
+        try:
+            k, n = int(self.k.get()), int(self.n.get())
+        except (tk.TclError, ValueError):
+            self.error.set("K and N must be numbers.")
+            return
+        if not self.app.password_opens_this_vault(self.pw.get()):
+            self.error.set("That is not the master password of this vault.")
+            return
+        try:
+            _id, self.shares = kitmod.create_kit(self.pw.get(), k, n)
+        except kitmod.ShareError as exc:
+            self.error.set(str(exc))
+            return
+        self.pw.set("")
+        self._show_shares()
+
+    def _show_shares(self):
+        for w in self.body.winfo_children():
+            w.destroy()
+        for w in self.bar.winfo_children():
+            w.destroy()
+        s0 = self.shares[0]
+        ttk.Label(self.body, wraplength=500, text=(
+            f"Kit ID {s0.kit_label}. Any {s0.k} of these {s0.n} shares recover your "
+            "password. Write each one on its own piece of paper, or save them "
+            "straight onto separate USB sticks. They disappear from this window "
+            "when you close it.")).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self.text = tk.Text(self.body, width=70, height=12, wrap="word", font="TkFixedFont")
+        self.text.grid(row=1, column=0)
+        for s in self.shares:
+            self.text.insert("end", f"Share {s.x} of {s.n}\n{kitmod.encode_share(s)}\n\n")
+        self.text.config(state="disabled")
+        for text, cmd, style in (("Save to folder…", self.save_files, "TButton"),
+                                 ("Done", self.destroy, "Accent.TButton")):
+            ttk.Button(self.bar, text=text, command=cmd, style=style).pack(side="left", padx=(8, 0))
+        self.update_idletasks()
+
+    def save_files(self):
+        folder = filedialog.askdirectory(parent=self, title="Folder for the share files (a USB stick is best)")
+        if not folder:
+            return
+        out = os.path.join(folder, f"ghostvault-kit-{self.shares[0].kit_label}")
+        try:
+            paths = kitmod.write_share_files(out, self.shares)
+        except (FileExistsError, OSError) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not write the share files: {exc}", parent=self)
+            return
+        messagebox.showinfo(APP_TITLE, f"Wrote {len(paths)} share files to\n{out}\n\n"
+                            "Move each to its own place and delete the others.", parent=self)
+
+    def destroy(self):
+        self.pw.set("")
+        self.shares = []
+        if hasattr(self, "text"):
+            try:
+                self.text.config(state="normal")
+                self.text.delete("1.0", "end")
+            except tk.TclError:
+                pass
+        super().destroy()
+
+
+class RecoverDialog(Modal):
+    """On the unlock screen: paste shares to test them or to unlock."""
+
+    def __init__(self, app, path):
+        super().__init__(app, "Recover with shares")
+        self.path = path
+        self.error = tk.StringVar()
+        self.unlocked = False
+        ttk.Label(self, wraplength=440, text=(
+            "Paste your recovery shares, one per line (they start with GVS1-). "
+            "Spaces, dashes and capitals don't matter.")).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self.text = tk.Text(self, width=64, height=8, wrap="char", font="TkFixedFont")
+        self.text.grid(row=1, column=0)
+        ttk.Label(self, textvariable=self.error, foreground=DANGER, wraplength=440).grid(
+            row=2, column=0, sticky="w", pady=(8, 0))
+        self.buttons(3, ("Cancel", self.destroy, "TButton"),
+                     ("Test only", lambda: self.go(False), "TButton"),
+                     ("Recover and unlock", lambda: self.go(True), "Accent.TButton"))
+
+    def _parse(self):
+        lines = [ln.strip() for ln in self.text.get("1.0", "end").splitlines() if ln.strip()]
+        shares = []
+        for i, ln in enumerate(lines, 1):
+            try:
+                s = kitmod.parse_share(ln)
+            except kitmod.ShareError as exc:
+                raise kitmod.ShareError(f"Line {i}: {exc}")
+            if shares and s.kit_id != shares[0].kit_id:
+                raise kitmod.ShareError(f"Line {i} belongs to a different kit.")
+            if any(s.x == t.x for t in shares):
+                raise kitmod.ShareError(f"Line {i} repeats a share you already entered.")
+            shares.append(s)
+        if not shares:
+            raise kitmod.ShareError("Paste at least one share.")
+        if len(shares) < shares[0].k:
+            raise kitmod.ShareError(f"Need {shares[0].k} shares; you pasted {len(shares)}.")
+        return shares
+
+    def go(self, unlock):
+        try:
+            password = kitmod.recover(self._parse())
+        except kitmod.ShareError as exc:
+            self.error.set(str(exc))
+            return
+        self.error.set("Deriving keys… this takes a moment by design.")
+        self.update_idletasks()
+        try:
+            session = Session.open(self.path, password)
+        except (container.ContainerError, OSError) as exc:
+            session = None
+        finally:
+            password = None
+        if session is None:
+            self.error.set("The shares fit together, but the password they give does not "
+                           "open this file. The kit may be out of date, belong to a "
+                           "different file, or include a wrong share.")
+            return
+        if not unlock:
+            session.lock()
+            self.error.set("")
+            messagebox.showinfo(APP_TITLE, "Good: these shares recover a password that "
+                                "opens a vault in this file.", parent=self)
+            return
+        self.session = session
+        self.unlocked = True
+        self.destroy()
+
+    def destroy(self):
+        try:
+            self.text.delete("1.0", "end")
+        except tk.TclError:
+            pass
+        super().destroy()
+
+
+class BackupReportDialog(Modal):
+    """List every backup in a folder with its verification status."""
+
+    def __init__(self, app, folder, deep_password=None):
+        super().__init__(app, "Verify backups")
+        cols = ("status", "when", "name", "deep")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=10)
+        for c, t, w in (("status", "Status", 80), ("when", "Taken", 140),
+                        ("name", "File", 300), ("deep", "Opens with password", 150)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w)
+        self.tree.grid(row=0, column=0)
+        items = backup.list_backups(folder, backup.vault_stem(app.session.path))
+        self.problems = 0
+        for b in items:
+            deep = ""
+            if not b.ok:
+                self.problems += 1
+            elif deep_password is not None:
+                try:
+                    info = backup.deep_check(b.path, deep_password)
+                except (container.ContainerError, OSError):
+                    info = None
+                if info is None:
+                    deep = "No"
+                    self.problems += 1
+                else:
+                    deep = f"Yes, {info['entries']} entries"
+            self.tree.insert("", "end", values=(
+                b.status.upper(), time.strftime("%Y-%m-%d %H:%M", time.localtime(b.taken)),
+                shown(b.name), deep))
+        if not items:
+            self.tree.insert("", "end", values=("", "", "No backups of this vault here", ""))
+        try:
+            state, _newest = backup.status_vs_vault(app.session.path, folder)
+        except (container.ContainerError, OSError):
+            state = "none"
+        self.state = state
+        note = {"current": "The newest backup matches your current vault.",
+                "outdated": "Your vault has changed since the newest backup. Back up again.",
+                "none": "There is no good backup of this vault in this folder yet."}[state]
+        ttk.Label(self, text=note, foreground=OK if state == "current" else WARN).grid(
+            row=1, column=0, sticky="w", pady=(8, 0))
+        self.buttons(2, ("Close", self.destroy, "TButton"))
+
+
 # ================================================================== app ==
 
 class App:
@@ -652,6 +918,8 @@ class App:
                   justify="center").grid(row=6, column=0, columnspan=3)
         ttk.Button(outer, text="Create a new vault file…", style="Flat.TButton",
                    command=self.new_vault).grid(row=7, column=0, columnspan=3, pady=(18, 0))
+        ttk.Button(outer, text="Forgot the password? Recover with shares…", style="Flat.TButton",
+                   command=self.recover_clicked).grid(row=8, column=0, columnspan=3)
         self.pw_entry.focus_set()
         self.root.bind("<Return>", lambda _e: self.unlock_clicked() if not self.session else None)
 
@@ -774,7 +1042,16 @@ class App:
         v.add_command(label="New entry", accelerator="Ctrl+N", command=self.add_entry)
         v.add_command(label="Generator…", command=self.open_generator)
         v.add_command(label="Health report…", command=self.open_health)
+        v.add_separator()
+        v.add_command(label="Change master password…", command=self.change_password)
+        v.add_command(label="Recovery kit…", command=self.open_kit)
         m.add_cascade(label="Vault", menu=v)
+        b = tk.Menu(m, tearoff=0)
+        b.add_command(label="Back up now…", command=self.backup_now)
+        b.add_command(label="Verify backups…", command=self.verify_backups)
+        b.add_command(label="Verify backups (open each with password)…",
+                      command=lambda: self.verify_backups(deep=True))
+        m.add_cascade(label="Backup", menu=b)
         o = tk.Menu(m, tearoff=0)
         al = tk.Menu(o, tearoff=0)
         for n in AUTOLOCK_CHOICES:
@@ -785,6 +1062,87 @@ class App:
                           variable=self.hide_capture, command=self._toggle_capture_protection)
         m.add_cascade(label="Options", menu=o)
         self.root.config(menu=m)
+
+    def recover_clicked(self):
+        path = self.path_var.get().strip()
+        if not path or not os.path.exists(path):
+            self.msg_var.set("Choose the vault file first.")
+            return
+        dlg = RecoverDialog(self, path)
+        dlg.run()
+        if not dlg.unlocked:
+            return
+        self.path = path
+        self.session = dlg.session
+        hardening.add_cleanup(self.session.lock)
+        self._activity()
+        self.show_main()
+        self.change_password(recovering=True)
+
+    def password_opens_this_vault(self, password) -> bool:
+        """True only if `password` unlocks the SAME vault that is open now
+        (so a decoy password can't be mistaken for the real one)."""
+        try:
+            other = Session.open(self.session.path, password)
+        except (container.ContainerError, OSError):
+            return False
+        if other is None:
+            return False
+        same = other._index == self.session._index
+        other.lock()
+        return same
+
+    def change_password(self, recovering=False):
+        if not self.session:
+            return
+        dlg = ChangePasswordDialog(self, recovering=recovering)
+        dlg.run()
+        if dlg.changed:
+            self._set_status("Master password changed. Make a new recovery kit if you had one.")
+
+    def open_kit(self):
+        if self.session:
+            KitDialog(self).run()
+
+    def backup_now(self):
+        if not self.session:
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="Backup folder (another drive is best)")
+        if not folder:
+            return
+        try:
+            r = backup.create_backup(self.session.path, folder)
+        except (backup.BackupError, container.ContainerError, OSError) as exc:
+            messagebox.showerror(APP_TITLE, f"Backup failed: {exc}", parent=self.root)
+            return
+        if r.status == "unchanged":
+            msg = "Nothing has changed since the newest backup, so no new copy was made."
+        else:
+            msg = (f"Backed up and verified (read back and compared byte for byte).\n"
+                   f"{r.valid_count} verified backup(s) kept in this folder.")
+        if r.warnings:
+            msg += "\n\n" + "\n".join(r.warnings)
+        messagebox.showinfo(APP_TITLE, msg, parent=self.root)
+
+    def verify_backups(self, deep=False):
+        if not self.session:
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="Folder with your backups")
+        if not folder:
+            return
+        password = None
+        if deep:
+            password = simpledialog.askstring(APP_TITLE, "Password to open each backup with:",
+                                              show="•", parent=self.root)
+            if password is None:
+                return
+        self.root.config(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            BackupReportDialog(self, folder, password).run()
+        finally:
+            self.root.config(cursor="")
+            password = None
 
     def _build_detail(self, body):
         d = ttk.Frame(body, style="Panel.TFrame", padding=16, width=400)

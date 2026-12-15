@@ -100,3 +100,45 @@ cannot be wiped.
 
 **Licensing note:** features were inspired by KeePassXC (GPL) but no code was
 copied; everything was written from public standards.
+
+
+---
+
+# v0.4 addendum: recovery kit and verified backups
+
+Same caveat as before: this is a **self-review by the AI that wrote the code**,
+not an independent audit.
+
+## What was added
+Shamir secret sharing over GF(256) (`shamir.py`), a share format and kit logic
+(`kit.py`), verified rotating backups (`backup.py`), CLI commands and window
+dialogs. 65 new automated tests (34 kit, 21 backup, 4 end-to-end command-line
+tests with the real key derivation, 6 window tests).
+
+## Design decisions
+| Decision | Reason |
+|---|---|
+| Only the master password is split, not a separate recovery key | A second key would need its own slot or header, which would break "no header, nothing identifies the file". |
+| Share = version, kit id, K, N, x, 64 data bytes, 4-byte checksum; checksum is **not** derived from the password | A mistyped share is caught on entry; the checksum leaks nothing about the secret. |
+| `create_kit` self-tests two subsets of shares before handing them out | A bad split can never be released. |
+| Secret padded to 64 bytes, zero padding checked on recovery | Hides the password length and gives a built-in integrity check. |
+| Backup file name includes the SHA-256 prefix | Bit rot is detectable with no manifest, so a backup folder holds only vault-shaped files. |
+| Verify by read-back with the page cache dropped where the OS allows | A copy that "succeeded" into the cache but not onto the drive is caught. |
+| Rotation counts and deletes only verified files with matching names | A corrupt backup can't push a good one out, and unrelated files are never touched. |
+| `restore` sets aside, never deletes, an existing file, and rolls back on failure | Restoring can't lose the current vault. |
+
+## Attack surface review
+| Item | Result |
+|---|---|
+| Forged or tampered share | Detected by checksum, or by the vault refusing the recovered password. Tested for every single-character typo. |
+| Shares from different kits mixed | Rejected by kit id (CLI and window). |
+| Fewer than K shares | Reveal nothing (uniformity tested); program stops asking after K. |
+| Shares at rest | Plain text files, 0600 in a 0700 folder, never overwritten (`O_EXCL`). `.gitignore` blocks them. **Residual:** a file on disk can outlive deletion (SSD), so removable media is advised. |
+| Stale kit after password change | `kit check` reports it; the CLI and window warn after `passwd`. |
+| Decoy and kit | The window checks the password opens the **same** vault as the open session, so a decoy password can't be mistaken for the real one. A kit of the decoy password is possible and works for that vault. |
+| Backup deletes wrong files | Property tests: corrupt, foreign, differently-named and symlinked files are never removed; the just-made backup is never removed, even with a wrong clock. |
+| Backups and deniability | Each backup is another snapshot (residual risk 2 grows). The README says so. |
+| Secrets in the window | Shares live in a Tk text widget and are cleared on close, on lock and on quit; dialogs are hidden from capture on Windows (untested). |
+
+## Not verified
+Windows- and macOS-specific code paths (cache bypass with `F_NOCACHE`, screenshot protection) have only been reviewed, not run. Shamir sharing is not verifiable secret sharing: a dishonest holder can submit a wrong share.

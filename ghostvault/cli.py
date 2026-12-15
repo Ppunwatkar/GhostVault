@@ -5,6 +5,14 @@
     ghostvault gen  [LENGTH]   print a strong random password
     ghostvault gui  [FILE]     open the desktop window
 
+    ghostvault kit create  [FILE]   split your password into recovery shares
+    ghostvault kit check   [FILE]   test that your shares still work
+    ghostvault kit recover [FILE]   unlock with shares if you forgot the password
+
+    ghostvault backup create  FILE DEST   verified, dated copy of the vault
+    ghostvault backup verify  DEST        check every backup (add --deep to open them)
+    ghostvault backup restore BACKUP FILE bring a backup back (never overwrites silently)
+
 Adding further hidden vaults is done inside the shell ('addvault'), so it never
 appears in your terminal's command history.
 
@@ -21,7 +29,9 @@ import unicodedata
 import warnings
 from datetime import datetime
 
+from . import backup as backup_mod
 from . import clipboard, container, hardening
+from . import kit as kit_mod
 from .vault import Session, create_vault, generate_password, password_problem
 
 DEFAULT_FILE = "vault.bin"
@@ -137,6 +147,197 @@ def cmd_open(args):
         die("Could not open the vault.")       # same message for every failure
     hardening.add_cleanup(session.lock)
     Shell(session, args.autolock).run()
+
+
+# ----------------------------------------------------- recovery kit ------
+
+def _open_or_die(path, password):
+    try:
+        session = Session.open(path, password)
+    except container.ContainerError as e:
+        die(str(e))
+    if session is None:
+        die("Could not open the vault.")
+    return session
+
+
+def cmd_kit_create(args):
+    path = args.file
+    if not os.path.exists(path):
+        die(f"{path} not found.")
+    if args.out and args.screen:
+        die("Choose --out or --screen, not both.")
+    hardening.harden()
+    print("A recovery kit lets people you trust bring your vault back together, "
+          f"if {args.needed} of {args.total} of them cooperate.")
+    pw = ask_secret("Master password of the vault to protect: ")
+    _open_or_die(path, pw).lock()                  # proves the password is right
+    try:
+        kit_id, shares = kit_mod.create_kit(pw, args.needed, args.total)
+    except kit_mod.ShareError as e:
+        die(str(e))
+    label = shares[0].kit_label
+    if args.screen:
+        print(f"\nKit ID {label}. Write each share down on its own piece of paper.")
+        for s in shares:
+            input(f"\nPress Enter to show share {s.x} of {s.n} (make sure nobody is looking)... ")
+            print(kit_mod.share_file_text(s))
+        print("Clear this terminal's scrollback now (Cmd+K on macOS).")
+    else:
+        out = args.out or f"ghostvault-kit-{label}"
+        try:
+            paths = kit_mod.write_share_files(out, shares)
+        except FileExistsError:
+            die(f"A share file already exists in {out}; choose a new folder with --out.")
+        print(f"\nKit ID {label}: wrote {len(paths)} share files to {out}/")
+        print("These are plain text files on this disk. Move each one to its own USB "
+              "stick or print it, then delete the folder. (Deleting does not erase "
+              "data on an SSD; writing straight to a USB stick with --out is better.)")
+    print(f"\nAny {args.needed} of the {args.total} shares recover the password; fewer reveal nothing.")
+    print("Give each share to a different person or place. Never keep two together, "
+          "and never store one next to the vault file.")
+    print("Test it now:   ghostvault kit check " + path)
+    print("If you ever change the master password, this kit stops working: make a new one.")
+
+
+def _collect_shares():
+    shares = []
+    print("Enter your shares one at a time (they stay hidden). "
+          "Typing a blank line finishes.")
+    while True:
+        needed = shares[0].k if shares else None
+        text = ask_secret(f"Share #{len(shares) + 1}"
+                          + (f" (need {needed})" if needed else "") + ": ").strip()
+        if not text:
+            break
+        try:
+            s = kit_mod.parse_share(text)
+        except kit_mod.ShareError as e:
+            print(f"  {e}")
+            continue
+        if shares and s.kit_id != shares[0].kit_id:
+            print("  That share belongs to a different kit; not added.")
+            continue
+        if any(s.x == t.x for t in shares):
+            print("  You already entered that share.")
+            continue
+        shares.append(s)
+        print(f"  OK ({len(shares)} of {s.k} needed)")
+        if len(shares) >= s.k:
+            break
+    if not shares:
+        die("No shares entered.")
+    if len(shares) < shares[0].k:
+        die(f"Need {shares[0].k} shares; only {len(shares)} entered.")
+    return shares
+
+
+def _session_from_shares(path):
+    shares = _collect_shares()
+    try:
+        pw = kit_mod.recover(shares)
+    except kit_mod.ShareError as e:
+        die(str(e))
+    try:
+        session = Session.open(path, pw)
+    except container.ContainerError as e:
+        die(str(e))
+    if session is None:
+        die("The shares fit together, but the password they give does not open any "
+            "vault in this file. The kit may be out of date (was the password "
+            "changed since?), or belong to a different file, or one share is wrong.")
+    return session
+
+
+def cmd_kit_check(args):
+    if not os.path.exists(args.file):
+        die(f"{args.file} not found.")
+    hardening.harden()
+    _session_from_shares(args.file).lock()
+    print("Good: these shares recover a password that opens a vault in this file.")
+
+
+def cmd_kit_recover(args):
+    if not os.path.exists(args.file):
+        die(f"{args.file} not found.")
+    hardening.harden()
+    hardening.add_cleanup(clipboard.clear_now)
+    session = _session_from_shares(args.file)
+    hardening.add_cleanup(session.lock)
+    print("Recovered and unlocked. Choose a new master password now with the "
+          "'passwd' command, then make a new recovery kit.")
+    Shell(session, args.autolock).run()
+
+
+# ------------------------------------------------------------ backups ----
+
+def cmd_backup_create(args):
+    try:
+        r = backup_mod.create_backup(args.file, args.dest, keep=args.keep)
+    except (backup_mod.BackupError, container.ContainerError, OSError) as e:
+        die(str(e))
+    if r.status == "unchanged":
+        print(f"Nothing has changed since the newest backup ({os.path.basename(r.path)}); "
+              "no new copy was made.")
+    else:
+        print(f"Backed up to {r.path}")
+        print("  Verified: read back from the drive and compared byte for byte.")
+        print(f"  {r.valid_count} verified backup(s) kept"
+              + (f"; removed {len(r.pruned)} older one(s)." if r.pruned else "."))
+    for w in r.warnings:
+        print("Warning: " + w)
+
+
+def cmd_backup_verify(args):
+    items = backup_mod.list_backups(args.dest)
+    if not items:
+        die("No GhostVault backups found in that folder.")
+    password = None
+    if args.deep:
+        password = ask_secret("Password (used to open each backup; ~1 s each by design): ")
+    bad = 0
+    print("Backups, newest first:")
+    for b in items:
+        line = f"  {b.status.upper():<10} {fmt_time(b.taken)}  {b.name}"
+        if not b.ok:
+            bad += 1
+        elif args.deep:
+            try:
+                info = backup_mod.deep_check(b.path, password)
+            except container.ContainerError:
+                info = None
+            if info is None:
+                bad += 1
+                line += "  -> that password does NOT open it"
+            else:
+                line += f"  -> opens, {info['entries']} entries"
+                if info["last_modified"]:
+                    line += f", last change {fmt_time(info['last_modified'])}"
+        print(line)
+    if args.file:
+        try:
+            state, newest = backup_mod.status_vs_vault(args.file, args.dest)
+        except (container.ContainerError, OSError) as e:
+            die(str(e))
+        print({"current": "The newest backup matches your current vault.",
+               "outdated": "Your vault has changed since the newest backup: back up again.",
+               "none": "There is no good backup of this vault yet."}[state])
+        if state != "current":
+            bad += 1
+    print(f"\n{len(items) - sum(not b.ok for b in items)} of {len(items)} backups verified"
+          + ("." if not bad else "; see the problems above."))
+    sys.exit(1 if bad else 0)
+
+
+def cmd_backup_restore(args):
+    try:
+        target, replaced = backup_mod.restore(args.backup, args.file, force=args.force)
+    except (backup_mod.BackupError, container.ContainerError, OSError) as e:
+        die(str(e))
+    print(f"Restored {args.backup} to {target}")
+    if replaced:
+        print(f"The file that was there before is kept as {replaced}")
+    print(f"Check it opens with the password you remember:  ghostvault open {target}")
 
 
 # --------------------------------------------------------------- shell --
@@ -336,6 +537,8 @@ class Shell:
         new = ask_new_password("vault")
         self.s.change_password(new)
         print("Password changed.")
+        print("If you made a recovery kit for the old password, it no longer works. "
+              "Make a new one: ghostvault kit create <file>")
 
     def do_addvault(self, _):
         print("Enter the password of every OTHER vault in this file (not this "
@@ -372,6 +575,48 @@ def main(argv=None):
         if name == "open":
             sp.add_argument("--autolock", type=int, default=AUTOLOCK_SECONDS,
                             help="seconds idle before auto-lock (minimum 10)")
+
+    def file_arg(sp, name="file", default=DEFAULT_FILE):
+        sp.add_argument(name, nargs="?" if default else None, default=default)
+
+    kp = sub.add_parser("kit", help="recovery kit: split your password into shares")
+    ksub = kp.add_subparsers(dest="kit_command", required=True)
+    kc = ksub.add_parser("create", help="make shares of your master password")
+    file_arg(kc)
+    kc.add_argument("-k", "--needed", type=int, default=3, help="shares needed to recover (default 3)")
+    kc.add_argument("-n", "--total", type=int, default=5, help="shares to make (default 5)")
+    kc.add_argument("--out", help="folder for the share files (default: a new folder here)")
+    kc.add_argument("--screen", action="store_true",
+                    help="show shares on screen instead of writing files")
+    kc.set_defaults(func=cmd_kit_create)
+    kk = ksub.add_parser("check", help="test that shares still open your vault")
+    file_arg(kk)
+    kk.set_defaults(func=cmd_kit_check)
+    kr = ksub.add_parser("recover", help="unlock with shares (forgot the password)")
+    file_arg(kr)
+    kr.add_argument("--autolock", type=int, default=AUTOLOCK_SECONDS)
+    kr.set_defaults(func=cmd_kit_recover)
+
+    bp = sub.add_parser("backup", help="verified, versioned backups")
+    bsub = bp.add_subparsers(dest="backup_command", required=True)
+    bc = bsub.add_parser("create", help="make a verified backup of the vault file")
+    file_arg(bc, "file", None)
+    bc.add_argument("dest", help="folder for backups, ideally on another drive")
+    bc.add_argument("--keep", type=int, default=backup_mod.KEEP_DEFAULT,
+                    help=f"verified backups to keep (default {backup_mod.KEEP_DEFAULT}, minimum {backup_mod.KEEP_MIN})")
+    bc.set_defaults(func=cmd_backup_create)
+    bv = bsub.add_parser("verify", help="check every backup in a folder")
+    bv.add_argument("dest")
+    bv.add_argument("--file", help="also compare the newest backup with this vault file")
+    bv.add_argument("--deep", action="store_true",
+                    help="open each backup with your password (a real restore test)")
+    bv.set_defaults(func=cmd_backup_verify)
+    bs = bsub.add_parser("restore", help="bring a backup back")
+    bs.add_argument("backup")
+    bs.add_argument("file", help="where to put it")
+    bs.add_argument("--force", action="store_true",
+                    help="replace an existing file (it is kept aside, never deleted)")
+    bs.set_defaults(func=cmd_backup_restore)
 
     gui = sub.add_parser("gui", help="open the desktop window")
     gui.add_argument("file", nargs="?", default=None)

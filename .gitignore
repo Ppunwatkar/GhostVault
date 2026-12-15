@@ -19,3 +19,7 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Recovery-kit share files and backups must never be committed
+ghostvault-share-*
+ghostvault-kit-*/

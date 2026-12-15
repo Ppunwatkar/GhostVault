@@ -400,3 +400,139 @@ def test_nothing_is_written_besides_the_vault(app, vault_path):
     app.commit_entry(fields(title="x", password="some-password-123"))
     app.lock()
     assert sorted(os.listdir(os.path.dirname(vault_path))) == ["vault.bin"]
+
+
+# ---------------------------------------------------------------- v0.4 ----
+
+def _noop_run(monkeypatch):
+    """Make Modal.run just build the dialog (no grab/wait), keeping it for the test."""
+    made = []
+    monkeypatch.setattr(gui.Modal, "run", lambda self: made.append(self))
+    return made
+
+
+def test_change_password_dialog(app, vault_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    dlg = gui.ChangePasswordDialog(app)
+    dlg.old.set("wrong wrong wrong"); dlg.new1.set("brand new passphrase 1"); dlg.new2.set("brand new passphrase 1")
+    dlg.change()
+    assert "not right" in dlg.error.get() and not dlg.changed
+    dlg.old.set(DECOY)                                   # the decoy's password is not "the" password
+    dlg.change()
+    assert not dlg.changed
+    dlg.old.set(REAL); dlg.new2.set("different one here")
+    dlg.change()
+    assert "match" in dlg.error.get()
+    dlg.new2.set("brand new passphrase 1")
+    dlg.change()
+    assert dlg.changed
+    app.lock()
+    assert not app.unlock_with(vault_path, REAL)
+    assert app.unlock_with(vault_path, "brand new passphrase 1")
+
+
+def test_kit_dialog_and_recovery_roundtrip(app, vault_path, tmp_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    dlg = gui.KitDialog(app)
+    dlg.pw.set(DECOY); dlg.create()                       # wrong vault's password is refused
+    assert not dlg.shares and "not the master" in dlg.error.get()
+    dlg.pw.set(REAL); dlg.k.set(2); dlg.n.set(3); dlg.create()
+    assert len(dlg.shares) == 3 and dlg.pw.get() == ""
+    texts = [kit_encode(s) for s in dlg.shares]
+    assert REAL not in dlg.text.get("1.0", "end")
+    out_parent = str(tmp_path / "usb"); os.makedirs(out_parent)
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: out_parent)
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **k: None)
+    dlg.save_files()
+    folders = os.listdir(out_parent)
+    assert len(folders) == 1 and len(os.listdir(os.path.join(out_parent, folders[0]))) == 3
+    dlg.destroy()
+    app.lock()
+
+    # forgot the password: test only, then recover
+    made = _noop_run(monkeypatch)
+    rd = gui.RecoverDialog(app, vault_path)
+    rd.text.insert("1.0", texts[0] + "\n")
+    rd.go(False)
+    assert "Need 2" in rd.error.get()
+    rd.text.insert("end", texts[2] + "\n")
+    rd.go(False)
+    assert not rd.unlocked and rd.error.get() == ""
+    rd.go(True)
+    assert rd.unlocked and rd.session.vault is not None
+    rd.destroy()
+
+
+def kit_encode(share):
+    from ghostvault import kit
+    return kit.encode_share(share)
+
+
+def test_recover_dialog_rejects_mixed_and_repeated_shares(app, vault_path, monkeypatch):
+    from ghostvault import kit
+    _id1, a = kit.create_kit(REAL, 2, 3)
+    _id2, b = kit.create_kit(REAL, 2, 3)
+    rd = gui.RecoverDialog(app, vault_path)
+    rd.text.insert("1.0", kit.encode_share(a[0]) + "\n" + kit.encode_share(b[1]))
+    rd.go(True)
+    assert "different kit" in rd.error.get() and not rd.unlocked
+    rd.text.delete("1.0", "end")
+    rd.text.insert("1.0", kit.encode_share(a[0]) + "\n" + kit.encode_share(a[0]))
+    rd.go(True)
+    assert "repeats" in rd.error.get()
+    rd.text.delete("1.0", "end")
+    rd.text.insert("1.0", kit.encode_share(a[0])[:-3] + "AAA\n" + kit.encode_share(a[1]))
+    rd.go(True)
+    assert not rd.unlocked and rd.error.get()
+
+
+def test_recovery_from_the_unlock_screen_prompts_for_a_new_password(app, vault_path, monkeypatch):
+    from ghostvault import kit
+    _id, shares = kit.create_kit(REAL, 2, 3)
+    texts = [kit.encode_share(s) for s in shares[:2]]
+    app.path_var.set(vault_path)
+
+    def fake_run(self):
+        if isinstance(self, gui.RecoverDialog):
+            self.text.insert("1.0", "\n".join(texts))
+            self.go(True)
+        elif isinstance(self, gui.ChangePasswordDialog):
+            assert self.recovering
+            self.new1.set("after recovery passphrase 7"); self.new2.set("after recovery passphrase 7")
+            self.change()
+    monkeypatch.setattr(gui.Modal, "run", fake_run)
+    app.recover_clicked()
+    assert app.session is not None
+    app.lock()
+    assert not app.unlock_with(vault_path, REAL)
+    assert app.unlock_with(vault_path, "after recovery passphrase 7")
+
+
+def test_backup_menu_actions(app, vault_path, tmp_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    app.commit_entry(fields(title="A", password="abc12345xyz"))
+    dest = str(tmp_path / "bk")
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: dest)
+    infos = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **k: infos.append(a[1]))
+    app.backup_now()
+    assert "verified" in infos[-1] and len(os.listdir(dest)) == 1
+    app.backup_now()
+    assert "Nothing has changed" in infos[-1]
+    made = _noop_run(monkeypatch)
+    app.verify_backups()
+    rep = made[-1]
+    assert rep.state == "current" and rep.problems == 0
+    app.commit_entry(fields(title="B", password="abc12345xyz2"))
+    rep2 = gui.BackupReportDialog(app, dest, REAL)
+    assert rep2.state == "outdated" and rep2.problems == 0
+    rep3 = gui.BackupReportDialog(app, dest, "not the password")
+    assert rep3.problems == 1
+
+
+def test_menus_exist(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    menu = app.root.nametowidget(app.root["menu"])
+    labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+              if menu.type(i) == "cascade"]
+    assert "Backup" in labels and "Vault" in labels

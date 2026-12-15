@@ -101,6 +101,14 @@ def read_raw(path: str):
         return _split(_read_fd(f))
 
 
+def read_bytes(path: str) -> bytes:
+    """The whole file as one consistent snapshot. Saves replace the file
+    atomically, so this is always a complete old or new version, never a mix.
+    Raises ContainerError if it is not vault-sized."""
+    with open(path, "rb") as f:
+        return _read_fd(f)
+
+
 @contextlib.contextmanager
 def _locked(path: str):
     """Exclusive lock for a read-modify-write cycle, so two programs saving at
@@ -149,6 +157,11 @@ def _atomic_write(path: str, data: bytes) -> None:
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+
+
+def write_file_atomic(path: str, data: bytes) -> None:
+    """Public name for the crash-safe write used for saves and backups."""
+    _atomic_write(path, data)
 
 
 def _write_raw(path: str, salt: bytes, slots) -> None:
