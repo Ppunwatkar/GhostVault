@@ -162,3 +162,49 @@ Self-review again, not an independent audit.
 | Custom time not persisted | By design: no settings file. Documented. |
 
 **Not done:** hiding the *program itself* (process list, install folder, taskbar entry). A normal user-level program cannot do this reliably on every platform, and pretending otherwise would be misleading.
+
+
+---
+
+# v0.5.1 addendum: attacker-style penetration test
+
+Method: pulled the live GitHub repo and compared it to the local source (identical, 31 tracked files); scanned the
+files and the whole git history for secrets, vault files and identity leaks; ran `pip-audit` on the pinned
+dependencies (no known vulnerabilities) and `bandit` (no medium or high findings); then wrote attack scripts:
+malformed-but-authenticated vault payloads, a decompression bomb, 20,000 fuzzed share strings, every one-character
+edit of a share, forged shares with valid checksums, crafted share fields, random backup histories with wrong
+clocks, corruption and junk files (60 runs), restore and hide edge cases, and GUI abuse (the window locking itself
+while a dialog is open, odd file paths, a vault file moved under an open window).
+
+**Same caveat as before: this was done by the AI that wrote the code. It is not an independent audit.**
+
+## Found and fixed
+| # | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| P1 | Medium | Saving a vault that is reached through a symlink replaced the link with a private copy, so the real vault silently stopped updating. | Writes resolve the link first. | `test_P1_*` |
+| P2 | Low-Med | A vault whose decrypted data was malformed (wrong types, missing fields, not zlib) crashed the program with an uncaught exception, in the window or the terminal. Needs a valid password for that slot, so it can't be done to someone else's vault, but a damaged or imported slot hit it. | `Vault.from_bytes` validates every field and raises one clean "damaged" error. | `test_P2_*` (9 cases) |
+| P3 | Low-Med | A 140 KB authenticated payload expanded to 140 MB in memory. | Decompression is capped at 16 MiB. | `test_P3_*` |
+| P4 | Medium | If one share file already existed, `kit create` wrote the other shares anyway and left them behind as loose secret material. | All-or-nothing: checks first, and removes anything it wrote if anything fails. | `test_P4_*` |
+| P5 | Low | A share could be written two ways (stray bits in the last character) and a share claiming `n` above the 10-share limit was accepted. | Parser requires the canonical encoding and the limit. | `test_P5_*` |
+| P6 | Low | `backup restore --force` onto a folder moved the folder aside. | Refused. | `test_P6_*` |
+| P7 | Medium | A file in the backup folder named like a backup but with an impossible date (`v-99999999-999999-abcdef12.dat`) crashed `backup create`, `verify` and the window's backup list for everyone using that folder. | Such names are treated as "not ours" and never touched. | `test_P7_*` |
+| P8 | Low | Durations accepted non-ASCII digits (`٥m`, full-width `５m`). | ASCII digits only. | `test_P8_*` |
+| P9 | Medium | If the vault file vanished, was on a read-only drive or the disk was full, saving raised a raw OS error. In the window the entry stayed in memory but not on disk. | All write failures become a clean "Not saved" error and the existing roll-back runs. | `test_P9_*`, `test_P12_*` |
+| P10 | Low | `backup verify --deep` asked for a password without turning off core dumps. | Hardening is applied first. | `test_P10_*` |
+| P11 | Low | If auto-lock fired while the backup folder picker or the deep-verify password prompt was open, the window raised an exception when the dialog returned. | The session is re-checked after each blocking dialog. | `test_P11_*` |
+| P13 | Low | `ghostvault-gui --autolock=5m` (with an equals sign) was taken as a file name. | Proper option parsing; unknown options are errors. | `test_P13_*` |
+
+## Found, not a code bug: needs your action
+| # | Finding |
+|---|---|
+| R1 | **Your v0.4 commit (`baadecb`) still shows your real name and `mikko@...local` hostname in public history.** The v0.5 commit was fixed, the one before it was not. Rewriting history and force-pushing fixes the branch. Old commit pages can stay reachable by their hash on GitHub for a while (cached views, forks); GitHub support can purge them. |
+
+## Reviewed and accepted (documented, not changed)
+* Backup names carry an unauthenticated timestamp. Someone who can write into your backup folder could plant files with future dates to push real backups out of rotation. They could equally delete the folder. Keep the backup drive private.
+* The window's "Recover with shares" box shows the pasted shares in plain text (the terminal version hides them). Shoulder-surfing needs K shares to matter.
+* One dishonest share holder who has already seen the other K-1 shares could forge the K-th; the result still has to open a vault in the file, so it only produces a failure.
+* No unlock attempt limit exists. The file is offline, so an attacker with it can guess without any limit; only Argon2 (256 MiB, 3 passes) slows them. Use a long passphrase.
+* The clipboard behaviour, in-memory secrets, same-user malware and the Windows/macOS-specific code remain as listed in README limitations 1, 4, 9 and 12.
+
+## Not found
+No way to open a vault without its password, no plaintext or key material written to disk, no secrets or vault files in the repo or its history, no known-vulnerable dependency, no crash from 20,000 fuzzed shares, no violation of the backup-rotation rules in 60 random histories with corruption and clock changes.

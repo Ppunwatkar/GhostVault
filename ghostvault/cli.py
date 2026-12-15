@@ -101,7 +101,7 @@ def parse_duration(text, default_unit="s"):
     unit = default_unit
     if text and text[-1] in units:
         unit, text = text[-1], text[:-1].strip()
-    if not text.isdigit():
+    if not (text.isascii() and text.isdigit()):
         raise ValueError("use a whole number, optionally followed by s, m or h (for example 90s, 5m, 2h)")
     seconds = int(text) * units[unit]
     if not AUTOLOCK_MIN_SECONDS <= seconds <= AUTOLOCK_MAX_SECONDS:
@@ -354,6 +354,7 @@ def cmd_backup_verify(args):
         die("No GhostVault backups found in that folder.")
     password = None
     if args.deep:
+        hardening.harden()                  # no core dumps while a password is in memory
         password = ask_secret("Password (used to open each backup; ~1 s each by design): ")
     bad = 0
     print("Backups, newest first:")

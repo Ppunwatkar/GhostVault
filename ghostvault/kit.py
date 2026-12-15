@@ -94,8 +94,10 @@ def parse_share(text: str) -> Share:
     if body[0] != VERSION:
         raise ShareError("This share is from a newer GhostVault version.")
     kit_id, k, n, x, data = body[1:5], body[5], body[6], body[7], body[8:]
-    if not (2 <= k <= n <= 255 and 1 <= x <= n):
+    if not (2 <= k <= n <= MAX_SHARES and 1 <= x <= n):
         raise ShareError("This share's numbers are inconsistent.")
+    if base64.b32encode(raw).decode().rstrip("=") != t:
+        raise ShareError("That is not a valid share (stray bits at the end).")
     return Share(kit_id, k, n, x, data)
 
 
@@ -167,12 +169,23 @@ def share_file_text(share: Share) -> str:
 def write_share_files(directory: str, shares) -> list:
     """Write one text file per share (owner-only permissions). Returns paths."""
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    paths = []
-    for s in shares:
-        path = os.path.join(directory, f"ghostvault-share-{s.x}-of-{s.n}.txt")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                     | getattr(os, "O_BINARY", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(share_file_text(s))
-        paths.append(path)
-    return paths
+    targets = [os.path.join(directory, f"ghostvault-share-{s.x}-of-{s.n}.txt") for s in shares]
+    taken = [p for p in targets if os.path.lexists(p)]
+    if taken:                                   # check first: never write a partial kit
+        raise FileExistsError(f"{taken[0]} already exists")
+    written = []
+    try:
+        for s, path in zip(shares, targets):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_BINARY", 0), 0o600)
+            written.append(path)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(share_file_text(s))
+    except BaseException:
+        for p in written:                       # a half-written kit is secret material: remove it
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
+    return written

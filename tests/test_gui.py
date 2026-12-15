@@ -621,3 +621,59 @@ def test_hide_open_vault_file_keeps_saving_to_it(app, vault_path, tmp_path, monk
     assert sorted(os.listdir(tmp_path)) == [".vault.bin"]
     app.hide_vault_file()                                   # second time: just says it's hidden
     assert "already hidden" in infos[-1]
+
+
+# --------------------------------------- v0.5.1 pentest regressions (P11+) ----
+
+def test_P11_lock_while_the_backup_folder_picker_is_open(app, vault_path, tmp_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+
+    def pick(**k):
+        app.lock("Locked after idle.")
+        return str(tmp_path / "bk")
+    monkeypatch.setattr(gui.filedialog, "askdirectory", pick)
+    app.backup_now()                                # must not raise
+    assert app.session is None and not os.path.exists(tmp_path / "bk")
+
+
+def test_P11_lock_while_the_deep_verify_prompt_is_open(app, vault_path, tmp_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(tmp_path))
+
+    def ask(*a, **k):
+        app.lock("Locked after idle.")
+        return REAL
+    monkeypatch.setattr(gui.simpledialog, "askstring", ask)
+    app.verify_backups(deep=True)                   # must not raise
+    assert app.session is None
+
+
+def test_P12_save_to_a_vanished_file_rolls_back_and_says_so(app, vault_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    os.rename(vault_path, vault_path + ".moved")
+    ok = app.commit_entry(fields(title="t", password="some-password-123"))
+    assert ok is False and app.session.vault.entries == []          # rolled back
+    assert app.errors and "Could not write" in app.errors[-1][1]
+
+
+def test_P13_gui_main_option_parsing(monkeypatch):
+    seen = {}
+
+    class FakeApp:
+        def __init__(self, root, path, autolock):
+            seen.update(path=path, autolock=autolock)
+
+        def close(self): pass
+
+    class FakeRoot:
+        def mainloop(self): pass
+        def destroy(self): seen["destroyed"] = True
+
+    monkeypatch.setattr(gui.tk, "Tk", lambda: FakeRoot())
+    monkeypatch.setattr(gui, "App", FakeApp)
+    gui.main(["--autolock=20m", "x.bin"])
+    assert seen == {"path": "x.bin", "autolock": 1200}
+    with pytest.raises(SystemExit):
+        gui.main(["--nonsense"])
+    with pytest.raises(SystemExit):
+        gui.main(["--autolock", "2s"])

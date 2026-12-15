@@ -121,8 +121,13 @@ def _inspect(path: str):
         status = "corrupt"
     else:
         status = "ok"
+    taken = None
     if m:
-        taken = calendar.timegm(time.strptime(m["date"] + m["time"], "%Y%m%d%H%M%S"))
+        try:
+            taken = calendar.timegm(time.strptime(m["date"] + m["time"], "%Y%m%d%H%M%S"))
+        except (ValueError, OverflowError):
+            m = None                       # digits that are not a real date: not one of ours
+    if m:
         stem, digest8 = m["stem"], m["hash"]
     else:
         try:
@@ -234,6 +239,8 @@ def restore(backup_path: str, target: str, force: bool = False, now: int = None)
     if info.status != "ok":
         raise BackupError(f"That backup cannot be used: {info.status}.")
     replaced = None
+    if os.path.isdir(target):
+        raise BackupError(f"{target} is a folder. Give the full file name to restore to.")
     if os.path.lexists(target):
         if not force:
             raise BackupError(f"{target} already exists. Use --force to replace it; "

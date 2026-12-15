@@ -12,6 +12,33 @@ import zlib
 from . import container, crypto, generator
 
 HISTORY_KEEP = 10
+MAX_DECOMPRESSED = 16 * 1024 * 1024        # far above the ~1 MiB a full vault needs
+_TEXT_FIELDS = ("title", "username", "password", "url", "notes", "group", "totp")
+
+
+def _clean_entry(e) -> dict:
+    """Make one stored entry safe to use: every text field is a string and
+    every number is an integer. Raises ValueError for anything else."""
+    if not isinstance(e, dict):
+        raise ValueError("entry is not an object")
+    out = dict(e)
+    for k in _TEXT_FIELDS:
+        v = e.get(k, "")
+        if v is None:
+            v = ""
+        if not isinstance(v, str):
+            raise ValueError(f"field {k} is not text")
+        out[k] = v
+    out["id"] = e["id"] if isinstance(e.get("id"), str) and e["id"] else secrets.token_hex(4)
+    for k in ("created", "modified"):
+        out[k] = e[k] if isinstance(e.get(k), int) and not isinstance(e.get(k), bool) else _now()
+    hist = e.get("history", [])
+    if not isinstance(hist, list):
+        raise ValueError("history is not a list")
+    out["history"] = [
+        {"password": h["password"], "until": h["until"] if isinstance(h.get("until"), int) else 0}
+        for h in hist if isinstance(h, dict) and isinstance(h.get("password"), str)]
+    return out
 
 
 def _now() -> int:
@@ -33,8 +60,24 @@ class Vault:
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "Vault":
-        doc = json.loads(zlib.decompress(data).decode())
-        return cls(doc.get("entries", []), doc.get("created"))
+        """Parse decrypted vault data. Anything malformed (a damaged slot, or a
+        crafted file whose password you were tricked into using) raises
+        ContainerError instead of crashing the program later, and the output
+        size is capped so a tiny payload can't expand into gigabytes."""
+        try:
+            d = zlib.decompressobj()
+            raw = d.decompress(data, MAX_DECOMPRESSED + 1)
+            if len(raw) > MAX_DECOMPRESSED:
+                raise ValueError("too large")
+            doc = json.loads(raw.decode())
+            if not isinstance(doc, dict) or not isinstance(doc.get("entries", []), list):
+                raise ValueError("bad layout")
+            entries = [_clean_entry(e) for e in doc.get("entries", [])]
+            created = doc.get("created")
+            return cls(entries, created if isinstance(created, int) else None)
+        except (zlib.error, ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
+            raise container.ContainerError(
+                "The vault data is damaged and cannot be read.") from None
 
     # -- entries --
     def add(self, title, username="", password="", url="", notes="",

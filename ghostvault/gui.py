@@ -1168,7 +1168,7 @@ class App:
         if not self.session:
             return
         folder = filedialog.askdirectory(parent=self.root, title="Backup folder (another drive is best)")
-        if not folder:
+        if not folder or not self.session:      # cancelled, or the window locked meanwhile
             return
         try:
             r = backup.create_backup(self.session.path, folder)
@@ -1188,13 +1188,13 @@ class App:
         if not self.session:
             return
         folder = filedialog.askdirectory(parent=self.root, title="Folder with your backups")
-        if not folder:
+        if not folder or not self.session:
             return
         password = None
         if deep:
             password = simpledialog.askstring(APP_TITLE, "Password to open each backup with:",
                                               show="•", parent=self.root)
-            if password is None:
+            if password is None or not self.session:
                 return
         self.root.config(cursor="watch")
         self.root.update_idletasks()
@@ -1517,13 +1517,17 @@ def main(argv=None):
     path, autolock = None, None
     it = iter(argv)
     for a in it:
-        if a == "--autolock":
+        if a == "--autolock" or a.startswith("--autolock="):
+            value = a.partition("=")[2] if "=" in a else next(it, "")
             try:
-                autolock = parse_duration(next(it, ""), "m")
+                autolock = parse_duration(value, "m")
             except ValueError as exc:
                 root.destroy()
                 sys.exit(f"--autolock: {exc}")
-        elif path is None:
+        elif path is None and not a.startswith("--"):
             path = a
+        else:
+            root.destroy()
+            sys.exit(f"Unknown option: {a}")
     App(root, path, autolock)
     root.mainloop()

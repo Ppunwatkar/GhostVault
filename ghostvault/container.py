@@ -136,7 +136,10 @@ def _atomic_write(path: str, data: bytes) -> None:
     """Write to a temp file in the same folder, fsync, then rename over the
     original. A crash or power cut can never leave a half-written vault.
     The temp name is generic so a leftover file doesn't identify the app."""
-    directory = os.path.dirname(os.path.abspath(path))
+    # Follow a symlink to the real file, so saving updates the vault the link
+    # points to instead of silently replacing the link with a private copy.
+    path = os.path.realpath(path)
+    directory = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=directory)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -219,15 +222,19 @@ def write_slot(path: str, index: int, key: bytes, payload: bytes,
     else saved this same vault meanwhile: refuse rather than silently erase
     their changes. Returns the new slot blob."""
     padded = _pad(payload)                       # fail early if too big
-    with _locked(path) as f:
-        salt, slots = _split(_read_fd(f))        # fresh read under the lock
-        if expected is not None and slots[index] != expected:
-            raise ConcurrentModification(
-                "This vault was changed by another window since you opened it. "
-                "Your last change was NOT saved; quit and reopen to continue.")
-        slots[index] = crypto.encrypt(key, padded, _aad(salt, index))
-        _write_raw(path, salt, slots)
-        return slots[index]
+    try:
+        with _locked(path) as f:
+            salt, slots = _split(_read_fd(f))    # fresh read under the lock
+            if expected is not None and slots[index] != expected:
+                raise ConcurrentModification(
+                    "This vault was changed by another window since you opened it. "
+                    "Your last change was NOT saved; quit and reopen to continue.")
+            slots[index] = crypto.encrypt(key, padded, _aad(salt, index))
+            _write_raw(path, salt, slots)
+            return slots[index]
+    except OSError as exc:
+        # file moved or deleted, disk full, read-only drive... callers roll back
+        raise ContainerError(f"Could not write the vault file: {exc.strerror or exc}") from None
 
 
 def occupied_slots(path: str, keys) -> set:
