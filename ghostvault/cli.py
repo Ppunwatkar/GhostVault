@@ -3,7 +3,8 @@
     ghostvault init [FILE]     create a vault file (+ optional decoy)
     ghostvault open [FILE]     unlock (real or decoy) and work in a shell
     ghostvault gen  [LENGTH]   print a strong random password
-    ghostvault gui  [FILE]     open the desktop window
+    ghostvault gui  [FILE]     open the desktop window (--autolock 5m sets the idle lock)
+    ghostvault hide FILE       hide the vault file from folder views (unhide to undo)
 
     ghostvault kit create  [FILE]   split your password into recovery shares
     ghostvault kit check   [FILE]   test that your shares still work
@@ -30,7 +31,7 @@ import warnings
 from datetime import datetime
 
 from . import backup as backup_mod
-from . import clipboard, container, hardening
+from . import clipboard, container, hardening, hidefile
 from . import kit as kit_mod
 from .vault import Session, create_vault, generate_password, password_problem
 
@@ -89,6 +90,35 @@ def fmt_time(ts):
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
+AUTOLOCK_MIN_SECONDS = 10
+AUTOLOCK_MAX_SECONDS = 24 * 3600
+
+
+def parse_duration(text, default_unit="s"):
+    """'90' (default unit), '45s', '5m' or '2h' -> seconds. Raises ValueError."""
+    text = str(text).strip().lower()
+    units = {"s": 1, "m": 60, "h": 3600}
+    unit = default_unit
+    if text and text[-1] in units:
+        unit, text = text[-1], text[:-1].strip()
+    if not text.isdigit():
+        raise ValueError("use a whole number, optionally followed by s, m or h (for example 90s, 5m, 2h)")
+    seconds = int(text) * units[unit]
+    if not AUTOLOCK_MIN_SECONDS <= seconds <= AUTOLOCK_MAX_SECONDS:
+        raise ValueError("choose between 10 seconds and 24 hours")
+    return seconds
+
+
+def duration_arg(default_unit="s"):
+    """argparse `type=` for an auto-lock time."""
+    def convert(text):
+        try:
+            return parse_duration(text, default_unit)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc))
+    return convert
+
+
 def die(msg, code=1):
     print(msg, file=sys.stderr)
     hardening.run_cleanups()
@@ -120,13 +150,21 @@ def cmd_init(args):
     except BaseException:
         os.remove(path)
         raise
+    if getattr(args, "hide", False):
+        try:
+            path = hidefile.hide(path)
+        except (hidefile.HideError, OSError) as e:
+            print(f"Note: the vault was created but could not be hidden ({e}).")
     # Same output either way, so screen history doesn't reveal a decoy exists.
     print(f"Created {path}. Clear this terminal's scrollback if others can see it.")
 
 
 def cmd_gui(args):
     from . import gui            # imported here so the CLI never needs tkinter
-    gui.main([args.file] if args.file else [])
+    argv = [args.file] if args.file else []
+    if args.autolock:
+        argv += ["--autolock", f"{args.autolock}s"]
+    gui.main(argv)
 
 
 def cmd_gen(args):
@@ -267,6 +305,28 @@ def cmd_kit_recover(args):
     print("Recovered and unlocked. Choose a new master password now with the "
           "'passwd' command, then make a new recovery kit.")
     Shell(session, args.autolock).run()
+
+
+# ------------------------------------------------- hide file on disk -----
+
+def cmd_hide(args):
+    try:
+        container.read_bytes(args.file)                  # must be a vault-sized file
+        new = hidefile.hide(args.file)
+    except (hidefile.HideError, container.ContainerError, OSError) as e:
+        die(str(e))
+    print(f"Hidden. The vault file is now: {new}")
+    print("Open it with that exact path (file pickers won't list hidden files).")
+    print("This only keeps it off the Desktop and out of casual browsing; "
+          "'show hidden files' or a search will still find it.")
+
+
+def cmd_unhide(args):
+    try:
+        new = hidefile.unhide(args.file)
+    except (hidefile.HideError, OSError) as e:
+        die(str(e))
+    print(f"The vault file is now visible as: {new}")
 
 
 # ------------------------------------------------------------ backups ----
@@ -420,6 +480,7 @@ class Shell:
   history N [reveal]  previous passwords of entry N
   gen [LEN]           generate a password
   passwd              change this vault's password
+  autolock [TIME]     show or set the idle time before locking (90s, 5m, 2h)
   addvault            add another hidden vault to this file
   lock / quit         lock and exit""")
 
@@ -529,6 +590,12 @@ class Shell:
             raise ValueError("Maximum length is 256.")
         print(generate_password(n))
 
+    def do_autolock(self, arg):
+        if arg:
+            self.autolock = parse_duration(arg, "m")     # a bare number means minutes here
+        print(f"Auto-lock after {self.autolock} seconds idle "
+              f"({self.autolock / 60:g} min). Applies to this session only.")
+
     def do_passwd(self, _):
         # Verify by actually unlocking with it and checking it is THIS vault.
         check = Session.open(self.s.path, ask_secret("Current password: "))
@@ -572,9 +639,13 @@ def main(argv=None):
         sp = sub.add_parser(name)
         sp.add_argument("file", nargs="?", default=DEFAULT_FILE)
         sp.set_defaults(func=fn)
+        if name == "init":
+            sp.add_argument("--hide", action="store_true",
+                            help="also hide the file from folder views (see 'hide')")
         if name == "open":
-            sp.add_argument("--autolock", type=int, default=AUTOLOCK_SECONDS,
-                            help="seconds idle before auto-lock (minimum 10)")
+            sp.add_argument("--autolock", type=duration_arg("s"), default=AUTOLOCK_SECONDS,
+                            metavar="TIME", help="idle time before auto-lock: 90, 90s, 5m or 2h "
+                            "(10 seconds to 24 hours, default 2m)")
 
     def file_arg(sp, name="file", default=DEFAULT_FILE):
         sp.add_argument(name, nargs="?" if default else None, default=default)
@@ -594,7 +665,8 @@ def main(argv=None):
     kk.set_defaults(func=cmd_kit_check)
     kr = ksub.add_parser("recover", help="unlock with shares (forgot the password)")
     file_arg(kr)
-    kr.add_argument("--autolock", type=int, default=AUTOLOCK_SECONDS)
+    kr.add_argument("--autolock", type=duration_arg("s"), default=AUTOLOCK_SECONDS, metavar="TIME",
+                    help="idle time before auto-lock: 90, 90s, 5m or 2h")
     kr.set_defaults(func=cmd_kit_recover)
 
     bp = sub.add_parser("backup", help="verified, versioned backups")
@@ -618,8 +690,18 @@ def main(argv=None):
                     help="replace an existing file (it is kept aside, never deleted)")
     bs.set_defaults(func=cmd_backup_restore)
 
+    hp = sub.add_parser("hide", help="hide the vault file from normal folder views")
+    hp.add_argument("file", nargs="?", default=DEFAULT_FILE)
+    hp.set_defaults(func=cmd_hide)
+    up = sub.add_parser("unhide", help="undo 'hide'")
+    up.add_argument("file")
+    up.set_defaults(func=cmd_unhide)
+
     gui = sub.add_parser("gui", help="open the desktop window")
     gui.add_argument("file", nargs="?", default=None)
+    gui.add_argument("--autolock", type=duration_arg("m"), default=None, metavar="TIME",
+                     help="idle time before auto-lock: 5 (minutes), 90s, 5m or 2h "
+                     "(whole minutes, 1 minute to 24 hours; default 3m)")
     gui.set_defaults(func=cmd_gui)
 
     g = sub.add_parser("gen")

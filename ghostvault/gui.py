@@ -17,9 +17,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
-from . import backup, clipboard, container, generator, hardening, health, totp
+from . import backup, clipboard, container, generator, hardening, health, hidefile, totp
 from . import kit as kitmod
-from .cli import safe
+from .cli import parse_duration, safe
 from .vault import Session, create_vault, password_problem
 
 APP_TITLE = "GhostVault"
@@ -28,6 +28,7 @@ CLIPBOARD_SECONDS = 20
 REVEAL_SECONDS = 10
 AUTOLOCK_CHOICES = (1, 2, 3, 5, 10, 15)
 DEFAULT_AUTOLOCK_MIN = 3
+AUTOLOCK_MIN_LIMIT, AUTOLOCK_MAX_LIMIT = 1, 1440     # custom range, in minutes
 
 BG, PANEL, INK, MUTED = "#f3f4f7", "#ffffff", "#1d2330", "#667085"
 ACCENT, ACCENT_DARK, LINE = "#2f6fed", "#2459c4", "#d9dce3"
@@ -372,6 +373,7 @@ class NewVaultDialog(Modal):
         self.path = tk.StringVar(value=path)
         self.pw1, self.pw2 = tk.StringVar(), tk.StringVar()
         self.want_decoy = tk.BooleanVar(value=True)
+        self.want_hidden = tk.BooleanVar(value=True)
         self.d1, self.d2 = tk.StringVar(), tk.StringVar()
         self.error = tk.StringVar()
         ttk.Label(self, text="File").grid(row=0, column=0, sticky="e", padx=(0, 10), pady=4)
@@ -391,9 +393,12 @@ class NewVaultDialog(Modal):
             ent = ttk.Entry(self, textvariable=var, show="•")
             ent.grid(row=i, column=1, sticky="ew")
             self.decoy_widgets += [lab, ent]
+        ttk.Checkbutton(self, text="Hide the file from folder views (Desktop, Finder, Explorer)",
+                        variable=self.want_hidden).grid(row=6, column=0, columnspan=3,
+                                                        sticky="w", pady=(10, 0))
         ttk.Label(self, textvariable=self.error, foreground=DANGER, wraplength=420).grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        self.buttons(7, ("Cancel", self.destroy, "TButton"),
+            row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.buttons(8, ("Cancel", self.destroy, "TButton"),
                      ("Create", self.create, "Accent.TButton"))
         self.created = None
 
@@ -447,6 +452,11 @@ class NewVaultDialog(Modal):
             import os
             os.remove(path)
             raise
+        if self.want_hidden.get():
+            try:
+                path = hidefile.hide(path)
+            except (hidefile.HideError, OSError):
+                pass                           # the vault is fine; it is just not hidden
         self.created = path
         self.destroy()
 
@@ -723,11 +733,13 @@ class BackupReportDialog(Modal):
 # ================================================================== app ==
 
 class App:
-    def __init__(self, root, path=None):
+    def __init__(self, root, path=None, autolock_seconds=None):
         self.root = root
         self.session = None
         self.path = path or DEFAULT_FILE
-        self.autolock_min = tk.IntVar(value=DEFAULT_AUTOLOCK_MIN)
+        minutes = DEFAULT_AUTOLOCK_MIN if not autolock_seconds else max(
+            AUTOLOCK_MIN_LIMIT, round(autolock_seconds / 60))
+        self.autolock_min = tk.IntVar(value=min(minutes, AUTOLOCK_MAX_LIMIT))
         self.hide_capture = tk.BooleanVar(value=sys.platform == "win32")
         self.last_activity = time.monotonic()
         self.clip_deadline = None
@@ -1045,6 +1057,7 @@ class App:
         v.add_separator()
         v.add_command(label="Change master password…", command=self.change_password)
         v.add_command(label="Recovery kit…", command=self.open_kit)
+        v.add_command(label="Hide vault file from folder views", command=self.hide_vault_file)
         m.add_cascade(label="Vault", menu=v)
         b = tk.Menu(m, tearoff=0)
         b.add_command(label="Back up now…", command=self.backup_now)
@@ -1054,9 +1067,13 @@ class App:
         m.add_cascade(label="Backup", menu=b)
         o = tk.Menu(m, tearoff=0)
         al = tk.Menu(o, tearoff=0)
-        for n in AUTOLOCK_CHOICES:
-            al.add_radiobutton(label=f"{n} minute{'s' if n > 1 else ''}", value=n,
-                               variable=self.autolock_min)
+        current = self.autolock_min.get()
+        for n in sorted(set(AUTOLOCK_CHOICES) | {current}):
+            al.add_radiobutton(label=f"{n} minute{'s' if n > 1 else ''}"
+                               + ("  (custom)" if n not in AUTOLOCK_CHOICES else ""),
+                               value=n, variable=self.autolock_min)
+        al.add_separator()
+        al.add_command(label="Custom…", command=self.custom_autolock)
         o.add_cascade(label="Auto-lock after", menu=al)
         o.add_checkbutton(label="Hide window from screenshots (Windows)",
                           variable=self.hide_capture, command=self._toggle_capture_protection)
@@ -1099,6 +1116,49 @@ class App:
         dlg.run()
         if dlg.changed:
             self._set_status("Master password changed. Make a new recovery kit if you had one.")
+
+    def set_autolock_minutes(self, minutes) -> bool:
+        """Set the idle time (whole minutes, 1 to 1440). The menu is rebuilt so
+        a custom value shows as the selected entry. Not remembered between runs."""
+        try:
+            minutes = int(minutes)
+        except (TypeError, ValueError):
+            return False
+        if not AUTOLOCK_MIN_LIMIT <= minutes <= AUTOLOCK_MAX_LIMIT:
+            return False
+        self.autolock_min.set(minutes)
+        if self.session:
+            self._build_menu()
+            self._set_status(f"Auto-lock after {minutes} min of inactivity.")
+        return True
+
+    def custom_autolock(self):
+        value = simpledialog.askinteger(
+            APP_TITLE, f"Lock after how many minutes without activity?\n"
+            f"({AUTOLOCK_MIN_LIMIT} to {AUTOLOCK_MAX_LIMIT}; this is not remembered next time)",
+            initialvalue=self.autolock_min.get(), minvalue=AUTOLOCK_MIN_LIMIT,
+            maxvalue=AUTOLOCK_MAX_LIMIT, parent=self.root)
+        if value is not None:
+            self.set_autolock_minutes(value)
+
+    def hide_vault_file(self):
+        """Hide the open vault's file from folder views and keep working on it."""
+        if not self.session:
+            return
+        if hidefile.is_hidden(self.session.path):
+            messagebox.showinfo(APP_TITLE, "The vault file is already hidden.", parent=self.root)
+            return
+        try:
+            new = hidefile.hide(self.session.path)
+        except (hidefile.HideError, OSError) as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+            return
+        self.session.path = new
+        self.path = new
+        messagebox.showinfo(APP_TITLE, (
+            f"The vault file is now hidden:\n{new}\n\nNext time, type that exact path "
+            "on the unlock screen: file pickers don't list hidden files. Hiding only "
+            "keeps the file off the Desktop and out of casual browsing."), parent=self.root)
 
     def open_kit(self):
         if self.session:
@@ -1454,5 +1514,16 @@ def main(argv=None):
         root = tk.Tk()
     except tk.TclError as exc:
         sys.exit(f"Could not open a window: {exc}")
-    App(root, argv[0] if argv else None)
+    path, autolock = None, None
+    it = iter(argv)
+    for a in it:
+        if a == "--autolock":
+            try:
+                autolock = parse_duration(next(it, ""), "m")
+            except ValueError as exc:
+                root.destroy()
+                sys.exit(f"--autolock: {exc}")
+        elif path is None:
+            path = a
+    App(root, path, autolock)
     root.mainloop()

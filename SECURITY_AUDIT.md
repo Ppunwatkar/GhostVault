@@ -142,3 +142,23 @@ tests with the real key derivation, 6 window tests).
 
 ## Not verified
 Windows- and macOS-specific code paths (cache bypass with `F_NOCACHE`, screenshot protection) have only been reviewed, not run. Shamir sharing is not verifiable secret sharing: a dishonest holder can submit a wrong share.
+
+
+---
+
+# v0.5 addendum: hidden vault file and custom auto-lock
+
+Self-review again, not an independent audit.
+
+| Item | Result |
+|---|---|
+| A save replaces the file with a fresh one, which would silently make a hidden vault visible again | The writer copies the hidden marker to the new file before the swap (`hidefile.carry_over`). Tested on Linux, and on macOS only against a simulation. |
+| Windows may refuse to replace a hidden file | On a permission error the old file's attribute is cleared and the swap retried; the new file already carries the attribute. **Not run on Windows.** |
+| Hiding renames the file, which could overwrite something | `hide` and `unhide` refuse if the target name exists. Tested. |
+| `hide` on a non-vault file | The command checks the file is vault-sized first. Tested. |
+| Hiding gives a false sense of safety | README says plainly it is cosmetic and what still reveals the file (hidden-file view, search, process list). |
+| Backup names from a hidden file | The stem ignores the leading dot, so backups are named normally. Tested. |
+| Auto-lock values | Range-checked everywhere (10 s to 24 h in the terminal, 1 to 1440 min in the window); bad input is rejected, never silently clamped. Tested, including that the window really locks at the chosen time and not before. |
+| Custom time not persisted | By design: no settings file. Documented. |
+
+**Not done:** hiding the *program itself* (process list, install folder, taskbar entry). A normal user-level program cannot do this reliably on every platform, and pretending otherwise would be misleading.

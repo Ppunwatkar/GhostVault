@@ -73,6 +73,28 @@ ghostvault backup restore /Volumes/BACKUPDRIVE/gv/<backup>.dat vault.bin [--forc
 - `restore` never overwrites silently: with `--force` the old file is set aside as `.replaced-<time>`, not deleted.
 - It warns if the backup folder is on the same drive as the vault, since that doesn't survive a dead drive.
 
+### Hiding the vault file
+
+```
+ghostvault init notes.bin --hide      # create it already hidden
+ghostvault hide  notes.bin            # hide an existing vault; prints its new path
+ghostvault unhide .notes.bin
+```
+
+In the window, "Hide the file from folder views" is ticked by default when you create a vault, and **Vault > Hide vault file from folder views** hides one that is open.
+
+- **Windows:** the file gets the *hidden* attribute. **macOS:** the name gets a leading dot and the *hidden* flag. **Linux:** the name gets a leading dot.
+- The file stays hidden when you save (GhostVault carries the marker over to the new file on every save).
+- A hidden file isn't listed by file pickers, so type its exact path on the unlock screen (`~/.notes.bin`). Nothing is remembered between runs on purpose.
+- **This is cosmetic.** It keeps the file off the Desktop, out of casual browsing and out of thumbnails. "Show hidden files" or a search finds it again, and so would anyone who knows to look. What really protects you is that the file has no header and looks like random bytes. The *program* is not hidden either: it appears in the process list and wherever you installed it, and a determined person on your unlocked machine can find both. Hide the shortcut yourself by giving it a neutral name.
+
+### Auto-lock with your own time
+
+- **Window:** Options > Auto-lock after > a preset (1 to 15 minutes), or **Custom…** for any whole number of minutes from 1 to 1440 (24 hours). Start with a time already set: `ghostvault gui --autolock 20m` (also `90s`, `2h`; a bare number means minutes).
+- **Terminal:** `ghostvault open --autolock 5m` (10 seconds to 24 hours; `90`, `90s`, `5m`, `2h`), or `autolock 10m` inside the shell.
+- The lock also triggers on minimise. Locking wipes the screen, closes dialogs, clears the clipboard and drops the session.
+- The chosen time is **not saved**: the next start uses the default (3 minutes in the window, 2 in the terminal) unless you pass `--autolock` again. Saving it would mean a settings file, and this tool leaves none behind.
+
 Tip: give the file a dull name (for example `backup_2024.dat`). Nothing inside
 it identifies it as a vault.
 
@@ -122,10 +144,12 @@ Read these before relying on the tool.
 9. **Clipboard (GUI).** On Windows copied secrets are kept out of clipboard history and cloud sync. On macOS/Linux the window uses Tk's plain clipboard, which a clipboard manager may record. Text you select and copy by hand (for example from the notes box) is never auto-cleared.
 10. **The strength estimate is optimistic for passwords a person invented.** It is accurate for generated passwords and passphrases, but a human-made pattern like `Tr0ub4dor&3` scores far higher than a real attacker's guessing would. Treat "Weak" as a firm warning and "Strong" as a hint, not a promise.
 11. **One-time codes live in the same vault as the passwords.** One stolen vault gives up both factors. For your most important accounts keep the code in a separate authenticator or use a hardware key.
-12. The window was tested on Linux (153 automated tests plus a visual check). The **Windows-only parts** (clipboard history exclusion, screenshot protection) follow Microsoft's documented APIs but have not been run on Windows or macOS yet.
+12. The window was tested on Linux (186 automated tests plus a visual check). The **Windows-only parts** (clipboard history exclusion, screenshot protection) follow Microsoft's documented APIs but have not been run on Windows or macOS yet.
 
 13. **Recovery kit:** a dishonest share holder can hand you a wrong share (the shares are not verifiable); the vault check catches it, but not who did it. Anyone who collects K shares has your master password, so choose holders and K with that in mind. A kit protects the password at the moment it was made.
 14. **Backups don't protect against a vault that was already damaged or deleted by mistake before the backup ran**; keep several versions (the default does). A backup is only as private as its drive.
+
+15. **Hidden file:** see "Hiding the vault file" above. It is cosmetic. The Windows and macOS hiding code has not been run on those systems (on Linux the dot-prefix behaviour is tested, and the macOS flag logic is tested only against a simulation).
 
 ## Credits and licensing
 

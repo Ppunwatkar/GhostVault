@@ -25,9 +25,10 @@ import contextlib
 import os
 import secrets
 import struct
+import sys
 import tempfile
 
-from . import crypto
+from . import crypto, hidefile
 
 try:
     import fcntl          # POSIX advisory locks
@@ -146,7 +147,14 @@ def _atomic_write(path: str, data: bytes) -> None:
             os.chmod(tmp, 0o600)
         except OSError:
             pass
-        os.replace(tmp, path)
+        hidefile.carry_over(path, tmp)           # a hidden vault stays hidden
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            hidefile.clear_for_replace(path)     # Windows may refuse to replace a hidden file
+            os.replace(tmp, path)
         if hasattr(os, "O_DIRECTORY"):           # POSIX: persist the rename
             dfd = os.open(directory, os.O_DIRECTORY)
             try:

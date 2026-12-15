@@ -353,6 +353,7 @@ def test_new_vault_dialog_rules_and_creation(app, tmp_path):
     assert "differ" in dlg.error.get()
     dlg.d1.set(DECOY); dlg.d2.set(DECOY)
     dlg.create()
+    path = dlg.created                       # hidden by default, so the name may differ
     assert os.path.getsize(path) == container.FILE_SIZE
     assert Session.open(path, REAL) and Session.open(path, DECOY)
     assert Session.open(path, "not it at all!!") is None
@@ -536,3 +537,87 @@ def test_menus_exist(app, vault_path):
     labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
               if menu.type(i) == "cascade"]
     assert "Backup" in labels and "Vault" in labels
+
+
+# ------------------------------------------------- v0.5: autolock + hide ----
+
+def test_custom_autolock_minutes(app, vault_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    assert app.autolock_min.get() == gui.DEFAULT_AUTOLOCK_MIN
+    assert app.set_autolock_minutes(90)
+    assert app.autolock_min.get() == 90
+    for bad in (0, -5, 1441, "abc", None):
+        assert not app.set_autolock_minutes(bad)
+    assert app.autolock_min.get() == 90                    # rejected values change nothing
+    menu = app.root.nametowidget(app.root["menu"])
+    opt = [menu.nametowidget(menu.entrycget(i, "menu")) for i in range(menu.index("end") + 1)
+           if menu.type(i) == "cascade" and menu.entrycget(i, "label") == "Options"][0]
+    sub = opt.nametowidget(opt.entrycget(0, "menu"))
+    labels = [sub.entrycget(i, "label") for i in range(sub.index("end") + 1)
+              if sub.type(i) in ("radiobutton", "command")]
+    assert "90 minutes  (custom)" in labels and "Custom…" in labels
+
+
+def test_custom_autolock_really_locks_at_the_chosen_time(app, vault_path):
+    app.unlock_with(vault_path, REAL)
+    app.set_autolock_minutes(7)
+    app.last_activity = time.monotonic() - 6 * 60          # 6 min idle: still unlocked
+    app._tick()
+    assert app.session is not None
+    app.last_activity = time.monotonic() - 7 * 60 - 1      # past 7 min: locked
+    app._tick()
+    assert app.session is None
+    assert "7 min" in app.msg_var.get()
+
+
+def test_custom_autolock_dialog(app, vault_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    monkeypatch.setattr(gui.simpledialog, "askinteger", lambda *a, **k: 45)
+    app.custom_autolock()
+    assert app.autolock_min.get() == 45
+    monkeypatch.setattr(gui.simpledialog, "askinteger", lambda *a, **k: None)   # cancelled
+    app.custom_autolock()
+    assert app.autolock_min.get() == 45
+
+
+def test_autolock_from_the_launch_option(vault_path):
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display available")
+    a = gui.App(root, vault_path, autolock_seconds=2 * 3600)
+    try:
+        assert a.autolock_min.get() == 120
+    finally:
+        a.close(); root.destroy()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX naming")
+def test_new_vault_dialog_can_hide_the_file(app, tmp_path, monkeypatch):
+    folder = tmp_path / "docs"; folder.mkdir()
+    tmp_path = folder
+    target = str(tmp_path / "notes.bin")
+    dlg = gui.NewVaultDialog(app, target)
+    assert dlg.want_hidden.get()
+    dlg.pw1.set("a long enough passphrase 1"); dlg.pw2.set("a long enough passphrase 1")
+    dlg.want_decoy.set(False)
+    dlg.create()
+    assert dlg.created == str(tmp_path / ".notes.bin")
+    assert sorted(os.listdir(tmp_path)) == [".notes.bin"]
+    assert Session.open(dlg.created, "a long enough passphrase 1") is not None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX naming")
+def test_hide_open_vault_file_keeps_saving_to_it(app, vault_path, tmp_path, monkeypatch):
+    app.unlock_with(vault_path, REAL)
+    infos = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **k: infos.append(a[1]))
+    app.hide_vault_file()
+    hidden = str(tmp_path / ".vault.bin")
+    assert app.session.path == hidden and os.path.exists(hidden) and not os.path.exists(vault_path)
+    assert "hidden" in infos[-1]
+    app.commit_entry(fields(title="after hiding", password="some-password-123"))
+    assert [e["title"] for e in Session.open(hidden, REAL).vault.entries] == ["after hiding"]
+    assert sorted(os.listdir(tmp_path)) == [".vault.bin"]
+    app.hide_vault_file()                                   # second time: just says it's hidden
+    assert "already hidden" in infos[-1]
