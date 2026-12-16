@@ -677,3 +677,41 @@ def test_P13_gui_main_option_parsing(monkeypatch):
         gui.main(["--nonsense"])
     with pytest.raises(SystemExit):
         gui.main(["--autolock", "2s"])
+
+
+# ---- v0.6 "Redacted" look ---------------------------------------------------
+
+def test_password_is_a_bar_until_held(app):
+    from ghostvault import gui
+    app.unlock_with(app.path, REAL)
+    app.commit_entry(dict(title="Bar", username="u", password="s3cret-pass-1", url="", notes="",
+                          group="", totp=""))
+    app.select_entry(app.session.vault.entries[-1]["id"])
+    app.root.update()
+    assert app.d_pw.cget("text") == gui.HOLD_TEXT
+    app._hold_press()
+    assert app.d_pw.cget("text") == "s3cret-pass-1"
+    app._hold_release()
+    assert "s3cret-pass-1" not in app.d_pw.cget("text")
+    assert app.revealed is False
+
+
+def test_list_bars_do_not_leak_secret_length(app):
+    from ghostvault import gui
+    app.unlock_with(app.path, REAL)
+    a = gui.redaction_bar("same-id")
+    assert a == gui.redaction_bar("same-id")            # stable per entry
+    for iid in app.tree.get_children():
+        assert app.tree.item(iid)["values"][0].strip("█") == ""   # only bar blocks
+    for e in app.session.vault.entries:                 # username/password never in the list
+        for iid in app.tree.get_children():
+            assert e["password"] not in str(app.tree.item(iid)["values"])
+
+
+def test_unlock_screen_same_for_real_and_decoy(app):
+    app.unlock_with(app.path, DECOY)
+    shot_decoy = app.header_var.get().split("·")[0]
+    app.lock()
+    app.unlock_with(app.path, REAL)
+    assert app.header_var.get().split("·")[0] == shot_decoy
+    assert app.root.title() == "GhostVault"

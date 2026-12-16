@@ -208,3 +208,17 @@ while a dialog is open, odd file paths, a vault file moved under an open window)
 
 ## Not found
 No way to open a vault without its password, no plaintext or key material written to disk, no secrets or vault files in the repo or its history, no known-vulnerable dependency, no crash from 20,000 fuzzed shares, no violation of the backup-rotation rules in 60 random histories with corruption and clock changes.
+
+
+# v0.6.0 addendum: "Redacted" interface
+
+A presentation change, no change to the cryptography or file format.
+* The entry list no longer shows usernames. Each row shows a redaction bar
+  whose length is derived from the entry id, not from any secret, so it leaks
+  nothing about length. This also reduces shoulder-surfing exposure.
+* The password is a bar revealed only while the mouse button is held (or via
+  Space); release, lock, idle and the 10 s limit all cover it again.
+* Real and decoy vaults still render identically (test added).
+* Tested on Linux (Tk 8.6, Xvfb) only. The Windows and macOS look, including
+  rotated stamp text and system fonts, has not been run on those systems.
+* Self-review by the same AI that wrote the code, not an independent audit.

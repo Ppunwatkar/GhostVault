@@ -27,7 +27,15 @@ The window needs Python's `tkinter`, which the standard python.org installer
 for Windows and macOS includes (on Debian/Ubuntu: `sudo apt install python3-tk`).
 Create your first vault from the unlock screen ("Create a new vault file…").
 
-### The window
+### The window ("Redacted" look, v0.6)
+
+Paper, ink and one stamp-orange. Secrets are black bars: the list shows a bar
+instead of each username (its length is random per entry, so it never reveals
+how long anything is), and the password is a bar you **hold with the mouse**
+to read (or press Space on it); let go and it covers itself again. Locking is
+"sealing", unlocking is "breaking the seal". The look uses only your system's
+own fonts (Menlo, Consolas or DejaVu Sans Mono for the mono text) and adds no
+dependency. It is identical for the real vault and the decoy.
 
 - **Unlock screen:** the same for every vault; the title bar and every message are identical whether you opened the real vault or the decoy. Nothing is remembered between runs (no recent-files list, no settings file).
 - **Folders and search** (`Ctrl+F`), entry details with a masked password that **auto-hides after 10 s**, copy buttons that auto-clear the clipboard after 20 s (`Ctrl+C` password, `Ctrl+B` username).

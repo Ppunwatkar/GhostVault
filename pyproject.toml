@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghostvault"
-version = "0.5.1"
+version = "0.6.0"
 description = "Offline password vault with decoy vaults and fully encrypted metadata"
 license = { text = "MIT" }
 requires-python = ">=3.9"

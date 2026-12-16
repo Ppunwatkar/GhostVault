@@ -10,6 +10,7 @@ Privacy rules the window follows:
   and the in-memory session.
 """
 
+import math
 import os
 import sys
 import time
@@ -30,11 +31,32 @@ AUTOLOCK_CHOICES = (1, 2, 3, 5, 10, 15)
 DEFAULT_AUTOLOCK_MIN = 3
 AUTOLOCK_MIN_LIMIT, AUTOLOCK_MAX_LIMIT = 1, 1440     # custom range, in minutes
 
-BG, PANEL, INK, MUTED = "#f3f4f7", "#ffffff", "#1d2330", "#667085"
-ACCENT, ACCENT_DARK, LINE = "#2f6fed", "#2459c4", "#d9dce3"
-DANGER, WARN, OK = "#c0392b", "#b8730a", "#1b8a57"
+# "Redacted" look: paper, ink, and one stamp-orange used sparingly.
+BG = PANEL = "#ECE8DF"          # paper
+INK, MUTED = "#141414", "#6B675E"
+RULE, FIELD = "#CFC9BC", "#F6F3EC"  # hairlines, input fields
+STAMP = "#B83A12"               # the single accent colour
+ACCENT, ACCENT_DARK, LINE = INK, "#000000", INK
+DANGER, WARN, OK = STAMP, "#8A5A00", "#2F6B3A"
 STRENGTH_COLOR = {"Very weak": DANGER, "Weak": DANGER, "Reasonable": WARN,
                   "Strong": OK, "Excellent": OK}
+BAR = "\u2588"                  # full block: the redaction bar
+HOLD_TEXT = "HOLD TO READ"
+
+
+def mono_family() -> str:
+    """A monospace face that ships with the operating system (nothing is bundled)."""
+    if sys.platform == "win32":
+        return "Consolas"
+    if sys.platform == "darwin":
+        return "Menlo"
+    return "DejaVu Sans Mono"
+
+
+def redaction_bar(seed: str) -> str:
+    """A black bar whose length comes from the entry id, NOT from the secret,
+    so the list never leaks how long a username or password is."""
+    return BAR * (5 + sum(seed.encode("utf-8", "replace")) % 8)
 
 
 def shown(text) -> str:
@@ -253,7 +275,8 @@ class EntryDialog(Modal):
                   foreground=MUTED).grid(row=7, column=1, columnspan=2, sticky="w")
         label(8, "Notes")
         self.notes = tk.Text(self, width=44, height=6, wrap="word", relief="solid", bd=1,
-                             highlightthickness=0, font=app.base_font)
+                             highlightthickness=0, font=app.base_font, bg=FIELD, fg=INK,
+                             insertbackground=STAMP)
         self.notes.grid(row=8, column=1, columnspan=2, sticky="ew")
         self.notes.insert("1.0", e.get("notes", ""))
         ttk.Label(self, textvariable=self.error, foreground=DANGER).grid(
@@ -574,7 +597,8 @@ class KitDialog(Modal):
             "password. Write each one on its own piece of paper, or save them "
             "straight onto separate USB sticks. They disappear from this window "
             "when you close it.")).grid(row=0, column=0, sticky="w", pady=(0, 8))
-        self.text = tk.Text(self.body, width=70, height=12, wrap="word", font="TkFixedFont")
+        self.text = tk.Text(self.body, width=70, height=12, wrap="word", font="TkFixedFont", bg=FIELD, fg=INK,
+                         relief="solid", bd=1, highlightthickness=0)
         self.text.grid(row=1, column=0)
         for s in self.shares:
             self.text.insert("end", f"Share {s.x} of {s.n}\n{kitmod.encode_share(s)}\n\n")
@@ -620,7 +644,8 @@ class RecoverDialog(Modal):
         ttk.Label(self, wraplength=440, text=(
             "Paste your recovery shares, one per line (they start with GVS1-). "
             "Spaces, dashes and capitals don't matter.")).grid(row=0, column=0, sticky="w", pady=(0, 8))
-        self.text = tk.Text(self, width=64, height=8, wrap="char", font="TkFixedFont")
+        self.text = tk.Text(self, width=64, height=8, wrap="char", font="TkFixedFont", bg=FIELD, fg=INK,
+                         relief="solid", bd=1, highlightthickness=0)
         self.text.grid(row=1, column=0)
         ttk.Label(self, textvariable=self.error, foreground=DANGER, wraplength=440).grid(
             row=2, column=0, sticky="w", pady=(8, 0))
@@ -772,43 +797,66 @@ class App:
         base = tkfont.nametofont("TkDefaultFont")
         base.configure(size=10)
         tkfont.nametofont("TkTextFont").configure(size=10)
-        fam = base.actual("family")
+        sans = base.actual("family")
+        mono = mono_family()
         self.base_font = base
-        self.mono = tkfont.Font(family="Consolas" if sys.platform == "win32" else "DejaVu Sans Mono",
-                                size=10)
+        self.sans_family, self.mono_family = sans, mono
+        self.mono = tkfont.Font(family=mono, size=10)
         self.root.configure(bg=BG)
+        self.root.option_add("*TCombobox*Listbox.background", FIELD)
+        self.root.option_add("*TCombobox*Listbox.foreground", INK)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", INK)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", BG)
         st = ttk.Style(self.root)
         try:
             st.theme_use("clam")
         except tk.TclError:
             pass
-        st.configure(".", background=BG, foreground=INK, bordercolor=LINE, focuscolor=BG)
+        flat = dict(lightcolor=BG, darkcolor=BG)
+        st.configure(".", background=BG, foreground=INK, bordercolor=INK, focuscolor=BG,
+                     troughcolor=RULE, selectbackground=INK, selectforeground=BG)
         st.configure("TFrame", background=BG)
         st.configure("Panel.TFrame", background=PANEL)
         st.configure("TLabel", background=BG, foreground=INK)
         st.configure("Panel.TLabel", background=PANEL)
-        st.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=(fam, 9))
-        st.configure("Hero.TLabel", font=(fam, 26, "bold"))
-        st.configure("Sub.TLabel", foreground=MUTED)
-        st.configure("Title.Panel.TLabel", background=PANEL, font=(fam, 16, "bold"))
-        st.configure("Code.Panel.TLabel", background=PANEL, foreground=ACCENT_DARK,
-                     font=(self.mono.actual("family"), 20, "bold"))
-        st.configure("TButton", padding=(10, 5), background="#e8eaf0", bordercolor=LINE)
-        st.map("TButton", background=[("active", "#dcdfe8")])
-        st.configure("Accent.TButton", background=ACCENT, foreground="white", bordercolor=ACCENT)
-        st.map("Accent.TButton", background=[("active", ACCENT_DARK)])
-        st.configure("Flat.TButton", background=PANEL, bordercolor=PANEL, padding=(6, 2))
-        st.map("Flat.TButton", background=[("active", "#eef1f8")])
-        st.configure("Treeview", rowheight=28, background=PANEL, fieldbackground=PANEL,
-                     borderwidth=0)
-        st.configure("Treeview.Heading", font=(fam, 9, "bold"), background="#eceef3",
-                     relief="flat")
-        st.map("Treeview", background=[("selected", ACCENT)],
-               foreground=[("selected", "white")])
-        st.configure("TEntry", fieldbackground="white", padding=4)
-        st.configure("TCombobox", fieldbackground="white", padding=4)
-        st.configure("Horizontal.TProgressbar", troughcolor="#e6e8ee", background=ACCENT,
-                     thickness=5, borderwidth=0)
+        st.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=(mono, 8))
+        st.configure("Hero.TLabel", font=(sans, 40, "bold"))
+        st.configure("Sub.TLabel", foreground=MUTED, font=(mono, 9))
+        st.configure("Title.Panel.TLabel", background=PANEL, font=(sans, 26, "bold"))
+        st.configure("Code.Panel.TLabel", background=PANEL, foreground=INK, font=(mono, 24))
+        st.configure("TButton", padding=(12, 6), background=BG, foreground=INK, relief="solid",
+                     borderwidth=1, font=(mono, 9, "bold"), **flat)
+        st.map("TButton", background=[("active", INK)], foreground=[("active", BG)],
+               bordercolor=[("focus", INK)])
+        st.configure("Accent.TButton", background=INK, foreground=BG, bordercolor=INK,
+                     lightcolor=INK, darkcolor=INK)
+        st.map("Accent.TButton", background=[("active", "#3A3A3A")], foreground=[("active", BG)],
+               lightcolor=[("active", "#3A3A3A")], darkcolor=[("active", "#3A3A3A")])
+        st.configure("Flat.TButton", background=BG, bordercolor=BG, padding=(6, 2), relief="flat",
+                     foreground=INK, font=(mono, 9, "underline"), **flat)
+        st.map("Flat.TButton", background=[("active", BG)], foreground=[("active", STAMP)],
+               bordercolor=[("active", BG)])
+        st.configure("Treeview", rowheight=34, background=PANEL, fieldbackground=PANEL,
+                     foreground=INK, borderwidth=0, font=(sans, 11))
+        st.configure("Treeview.Heading", font=(mono, 8, "bold"), background=BG,
+                     foreground=MUTED, relief="flat", bordercolor=BG, lightcolor=BG, darkcolor=BG)
+        st.map("Treeview", background=[("selected", INK)], foreground=[("selected", BG)])
+        st.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        for name in ("TEntry", "TCombobox", "TSpinbox"):
+            st.configure(name, fieldbackground=FIELD, background=FIELD, foreground=INK,
+                         bordercolor=INK, padding=5, lightcolor=FIELD, darkcolor=FIELD,
+                         arrowcolor=INK, insertcolor=INK)
+        st.configure("TCheckbutton", background=BG, foreground=INK, indicatorbackground=FIELD,
+                     indicatorforeground=INK)
+        st.map("TCheckbutton", background=[("active", BG)], indicatorbackground=[("selected", INK)])
+        st.configure("TRadiobutton", background=BG, foreground=INK, indicatorbackground=FIELD)
+        st.map("TRadiobutton", background=[("active", BG)], indicatorbackground=[("selected", INK)])
+        st.configure("Horizontal.TScale", background=BG, troughcolor=RULE)
+        st.configure("Horizontal.TProgressbar", troughcolor=RULE, background=STAMP,
+                     thickness=4, borderwidth=0, lightcolor=STAMP, darkcolor=STAMP,
+                     bordercolor=RULE)
+        st.configure("Vertical.TScrollbar", background=BG, troughcolor=BG, bordercolor=BG,
+                     arrowcolor=INK)
 
     def protect(self, win):
         """Windows: ask the OS to exclude this window from screenshots and
@@ -906,32 +954,78 @@ class App:
             w.destroy()
         self.root.config(menu=tk.Menu(self.root))
 
+    def _rule(self, parent, thickness=1, color=INK):
+        return tk.Frame(parent, bg=color, height=thickness)
+
+    def _line_entry(self, parent, var, show=None, thickness=1):
+        """A borderless entry sitting on a ruled line (the 'form on paper' look)."""
+        box = tk.Frame(parent, bg=BG)
+        ent = tk.Entry(box, textvariable=var, show=show or "", relief="flat", bd=0, bg=BG,
+                       fg=INK, insertbackground=STAMP, insertwidth=2, highlightthickness=0,
+                       font=(self.mono_family, 11))
+        ent.pack(fill="x", pady=(2, 5))
+        self._rule(box, thickness).pack(fill="x")
+        return box, ent
+
+    def _draw_stamp(self, cv, text, cx, cy, w=184, h=44, deg=6):
+        """The rotated SEALED stamp, drawn on a canvas (no images, no fonts to bundle)."""
+        t = math.radians(deg)
+
+        def rot(x, y):
+            return (cx + x * math.cos(t) + y * math.sin(t), cy - x * math.sin(t) + y * math.cos(t))
+        for inset, width in ((0, 3), (6, 1)):
+            hw, hh = w / 2 - inset, h / 2 - inset
+            pts = [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh), rot(-hw, -hh)]
+            cv.create_line(*[c for pt in pts for c in pt], fill=STAMP, width=width)
+        try:
+            cv.create_text(cx, cy, text=text, fill=STAMP, angle=deg,
+                           font=(self.mono_family, 17, "bold"))
+        except tk.TclError:                       # a Tk without rotated text
+            cv.create_text(cx, cy, text=text, fill=STAMP, font=(self.mono_family, 17, "bold"))
+
     def show_unlock(self, message=""):
         self._clear_window()
         self.session = None
         self.pw_var = tk.StringVar()
         self.path_var = tk.StringVar(value=self.path)
         self.msg_var = tk.StringVar(value=message)
-        outer = ttk.Frame(self.root)
-        outer.place(relx=0.5, rely=0.46, anchor="center")
-        ttk.Label(outer, text="GhostVault", style="Hero.TLabel").grid(row=0, column=0, columnspan=3)
-        ttk.Label(outer, text="Offline. Encrypted. Nothing leaves this device.",
-                  style="Sub.TLabel").grid(row=1, column=0, columnspan=3, pady=(0, 22))
-        ttk.Label(outer, text="Vault file").grid(row=2, column=0, sticky="w")
-        ttk.Entry(outer, textvariable=self.path_var, width=40).grid(row=3, column=0, columnspan=2,
-                                                                     sticky="ew", pady=(2, 10))
-        ttk.Button(outer, text="Browse…", command=self._browse_open).grid(row=3, column=2, padx=(8, 0))
-        ttk.Label(outer, text="Password").grid(row=4, column=0, sticky="w")
-        self.pw_entry = ttk.Entry(outer, textvariable=self.pw_var, show="•", width=40)
-        self.pw_entry.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 14))
-        ttk.Button(outer, text="Unlock", style="Accent.TButton",
-                   command=self.unlock_clicked).grid(row=5, column=2, padx=(8, 0), pady=(2, 14))
-        ttk.Label(outer, textvariable=self.msg_var, foreground=DANGER, wraplength=400,
-                  justify="center").grid(row=6, column=0, columnspan=3)
-        ttk.Button(outer, text="Create a new vault file…", style="Flat.TButton",
-                   command=self.new_vault).grid(row=7, column=0, columnspan=3, pady=(18, 0))
-        ttk.Button(outer, text="Forgot the password? Recover with shares…", style="Flat.TButton",
-                   command=self.recover_clicked).grid(row=8, column=0, columnspan=3)
+        mono = self.mono_family
+        outer = tk.Frame(self.root, bg=BG)
+        outer.place(relx=0.5, rely=0.5, anchor="center")
+        W = 480
+        tk.Label(outer, text="FILE \u00b7 PERSONAL \u00b7 SEALED", font=(mono, 8), fg=MUTED, bg=BG
+                 ).grid(row=0, column=0, columnspan=2, sticky="w")
+        tk.Label(outer, text="Ghost\nVault", font=(self.sans_family, 52, "bold"), fg=INK, bg=BG,
+                 justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 10))
+        self._rule(outer, 2).grid(row=2, column=0, columnspan=2, sticky="ew")
+        tk.Label(outer, text="Offline. Encrypted. Nothing leaves this device.", font=(mono, 9),
+                 fg=MUTED, bg=BG).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        stamp = tk.Canvas(outer, width=W, height=84, bg=BG, highlightthickness=0)
+        stamp.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self._draw_stamp(stamp, "SEALED", W - 110, 44)
+
+        tk.Label(outer, text="VAULT FILE", font=(mono, 8), fg=MUTED, bg=BG
+                 ).grid(row=5, column=0, sticky="w")
+        browse = tk.Label(outer, text="Browse", font=(mono, 9, "underline"), fg=INK, bg=BG,
+                          cursor="hand2")
+        browse.grid(row=5, column=1, sticky="e")
+        browse.bind("<Button-1>", lambda _e: self._browse_open())
+        box, _ent = self._line_entry(outer, self.path_var)
+        box.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 16))
+        tk.Label(outer, text="PASSWORD", font=(mono, 8), fg=MUTED, bg=BG
+                 ).grid(row=7, column=0, sticky="w")
+        box, self.pw_entry = self._line_entry(outer, self.pw_var, show="\u25a0", thickness=2)
+        box.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 18))
+        ttk.Button(outer, text="BREAK THE SEAL", style="Accent.TButton", padding=(12, 12),
+                   command=self.unlock_clicked).grid(row=9, column=0, columnspan=2, sticky="ew")
+        tk.Label(outer, textvariable=self.msg_var, font=(mono, 9), fg=STAMP, bg=BG,
+                 wraplength=W, justify="left").grid(row=10, column=0, columnspan=2, sticky="w",
+                                                    pady=(10, 0))
+        ttk.Button(outer, text="Forgot it? Recover with shares", style="Flat.TButton",
+                   command=self.recover_clicked).grid(row=11, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(outer, text="New vault", style="Flat.TButton",
+                   command=self.new_vault).grid(row=11, column=1, sticky="e", pady=(8, 0))
+        outer.columnconfigure(0, minsize=W - 90)
         self.pw_entry.focus_set()
         self.root.bind("<Return>", lambda _e: self.unlock_clicked() if not self.session else None)
 
@@ -985,53 +1079,94 @@ class App:
     def show_main(self):
         self._clear_window()
         self._build_menu()
-        root = self.root
+        root, mono = self.root, self.mono_family
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self.refresh())
+        self.header_var, self.seal_var = tk.StringVar(), tk.StringVar(value="--:--")
+        self.autoseal_var = tk.StringVar()
 
-        bar = ttk.Frame(root, padding=(14, 12, 14, 8))
-        bar.pack(fill="x")
-        self.search_entry = ttk.Entry(bar, textvariable=self.search_var, width=34)
-        self.search_entry.pack(side="left")
-        ttk.Label(bar, text="  Search", style="Sub.TLabel").pack(side="left")
-        for text, cmd, style in (("Lock", self.lock, "TButton"),
-                                 ("Health", self.open_health, "TButton"),
-                                 ("Generator", self.open_generator, "TButton"),
-                                 ("+  New entry", self.add_entry, "Accent.TButton")):
-            ttk.Button(bar, text=text, command=cmd, style=style).pack(side="right", padx=(8, 0))
+        # ---- header: name, entry count, seal countdown, SEAL button
+        head = tk.Frame(root, bg=BG)
+        head.pack(fill="x", padx=18, pady=(12, 10))
+        tk.Label(head, text="GHOSTVAULT", font=(mono, 10, "bold"), bg=BG, fg=INK).pack(side="left")
+        tk.Label(head, textvariable=self.header_var, font=(mono, 8), bg=BG, fg=MUTED
+                 ).pack(side="left", padx=(14, 0))
+        ttk.Button(head, text="SEAL", style="Accent.TButton", padding=(14, 4),
+                   command=self.lock).pack(side="right")
+        self.seal_bar = ttk.Progressbar(head, length=76, maximum=60, mode="determinate")
+        self.seal_bar.pack(side="right", padx=(10, 12))
+        tk.Label(head, textvariable=self.seal_var, font=(mono, 11, "bold"), bg=BG, fg=INK
+                 ).pack(side="right")
+        tk.Label(head, text="SEALS IN", font=(mono, 8), bg=BG, fg=MUTED
+                 ).pack(side="right", padx=(0, 8))
+        self._rule(root, 2).pack(fill="x")
 
-        body = ttk.Frame(root, padding=(14, 0, 14, 0))
+        # ---- status bar first, so it keeps its place when the window shrinks
+        status = tk.Frame(root, bg=BG)
+        status.pack(side="bottom", fill="x", padx=18, pady=(0, 8))
+        self._rule(root, 1, RULE).pack(side="bottom", fill="x")
+        self.status_var, self.lock_var = tk.StringVar(), tk.StringVar()
+        tk.Label(status, textvariable=self.status_var, font=(mono, 8), bg=BG, fg=MUTED
+                 ).pack(side="left", pady=(6, 0))
+        tk.Label(status, textvariable=self.lock_var, font=(mono, 8), bg=BG, fg=MUTED
+                 ).pack(side="right", pady=(6, 0))
+
+        body = tk.Frame(root, bg=BG)
         body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
+        body.columnconfigure(2, weight=1)
         body.rowconfigure(0, weight=1)
 
-        self.groups = ttk.Treeview(body, show="tree", selectmode="browse")
-        self.groups.column("#0", width=170)
-        self.groups.grid(row=0, column=0, sticky="ns", padx=(0, 10))
+        # ---- left: the index of folders
+        side = tk.Frame(body, bg=BG, width=200)
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        side.rowconfigure(1, weight=1)
+        tk.Label(side, text="INDEX", font=(mono, 8), bg=BG, fg=MUTED
+                 ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 8))
+        self.groups = ttk.Treeview(side, show="tree", selectmode="browse")
+        self.groups.column("#0", width=176)
+        self.groups.grid(row=1, column=0, sticky="nsew", padx=(8, 0))
+        side.columnconfigure(0, weight=1)
         self.groups.bind("<<TreeviewSelect>>", self._group_selected)
+        foot = tk.Frame(side, bg=BG)
+        foot.grid(row=2, column=0, sticky="we", padx=14, pady=(0, 12))
+        tk.Label(foot, textvariable=self.autoseal_var, font=(mono, 8), bg=BG, fg=MUTED
+                 ).pack(anchor="w", padx=4)
+        for text, cmd in (("Recovery kit", self.open_kit), ("Back up now", self.backup_now),
+                          ("Health report", self.open_health)):
+            ttk.Button(foot, text=text, style="Flat.TButton", command=cmd).pack(anchor="w")
+        tk.Frame(body, bg=INK, width=1).grid(row=0, column=1, sticky="ns")
 
-        self.tree = ttk.Treeview(body, columns=("user", "group"), selectmode="browse")
-        self.tree.heading("#0", text="Title", anchor="w")
-        self.tree.heading("user", text="Username", anchor="w")
-        self.tree.heading("group", text="Folder", anchor="w")
-        self.tree.column("#0", width=210)
-        self.tree.column("user", width=150)
-        self.tree.column("group", width=110)
-        self.tree.grid(row=0, column=1, sticky="nsew")
+        # ---- middle: search and the list, secrets shown only as bars
+        mid = tk.Frame(body, bg=BG)
+        mid.grid(row=0, column=2, sticky="nsew")
+        mid.rowconfigure(2, weight=1)
+        mid.columnconfigure(0, weight=1)
+        sbar = tk.Frame(mid, bg=BG)
+        sbar.grid(row=0, column=0, sticky="ew", padx=(16, 14), pady=(14, 0))
+        tk.Label(sbar, text="Ctrl F", font=(mono, 8), bg=BG, fg=MUTED).pack(side="right")
+        self.search_entry = tk.Entry(sbar, textvariable=self.search_var, relief="flat", bd=0,
+                                     bg=BG, fg=INK, insertbackground=STAMP, insertwidth=2,
+                                     highlightthickness=0, font=(mono, 10))
+        self.search_entry.pack(side="left", fill="x", expand=True, pady=(0, 6))
+        hint = tk.Label(sbar, text="Find an entry", font=(mono, 10), bg=BG, fg=MUTED, cursor="xterm")
+        hint.place(x=0, y=0)
+        hint.bind("<Button-1>", lambda _e: self.search_entry.focus_set())
+        self.search_var.trace_add("write", lambda *_: hint.place_forget() if self.search_var.get()
+                                  else hint.place(x=0, y=0))
+        self._rule(mid, 1).grid(row=1, column=0, sticky="ew", padx=(16, 14))
+        self.tree = ttk.Treeview(mid, columns=("bar",), show="tree", selectmode="browse")
+        self.tree.column("#0", width=200, stretch=True)
+        self.tree.column("bar", width=110, stretch=False, anchor="e")
+        self.tree.grid(row=2, column=0, sticky="nsew", padx=(8, 8))
         self.tree.bind("<<TreeviewSelect>>", self._entry_selected)
         self.tree.bind("<Double-1>", lambda _e: self.edit_entry())
         self.tree.bind("<Control-c>", lambda _e: self.copy_password())
         self.tree.bind("<Control-b>", lambda _e: self.copy_username())
         self.tree.bind("<Delete>", lambda _e: self.delete_entry())
+        tk.Frame(body, bg=INK, width=1).grid(row=0, column=3, sticky="ns")
 
         self._build_detail(body)
-
-        status = ttk.Frame(root, padding=(14, 6))
-        status.pack(fill="x")
-        self.status_var = tk.StringVar()
-        self.lock_var = tk.StringVar()
-        ttk.Label(status, textvariable=self.status_var, style="Sub.TLabel").pack(side="left")
-        ttk.Label(status, textvariable=self.lock_var, style="Sub.TLabel").pack(side="right")
 
         root.bind("<Control-l>", lambda _e: self.lock())
         root.bind("<Control-n>", lambda _e: self.add_entry())
@@ -1205,62 +1340,85 @@ class App:
             password = None
 
     def _build_detail(self, body):
-        d = ttk.Frame(body, style="Panel.TFrame", padding=16, width=400)
-        d.grid(row=0, column=2, sticky="ns", padx=(10, 0))
+        mono = self.mono_family
+        d = tk.Frame(body, bg=PANEL, width=430)
+        d.grid(row=0, column=4, sticky="ns")
         d.grid_propagate(False)
         d.columnconfigure(0, weight=1)
         self.d = {}
-        self.d["empty"] = ttk.Label(d, text="Select an entry to see its details.",
-                                    style="Muted.TLabel")
-        self.d["empty"].grid(row=0, column=0, sticky="w")
-        panel = ttk.Frame(d, style="Panel.TFrame")
+        self.d["empty"] = tk.Label(d, text="Select an entry to see its details.", font=(mono, 9),
+                                   bg=PANEL, fg=MUTED)
+        self.d["empty"].grid(row=0, column=0, sticky="w", padx=22, pady=22)
+        panel = tk.Frame(d, bg=PANEL)
         panel.columnconfigure(0, weight=1)
         self.d["panel"] = panel
-        self.d_title = ttk.Label(panel, style="Title.Panel.TLabel", wraplength=300)
-        self.d_title.grid(row=0, column=0, columnspan=2, sticky="w")
-        self.d_group = ttk.Label(panel, style="Muted.TLabel")
-        self.d_group.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        px = {"padx": 22}
 
-        # Each field: a small caption (with its buttons on the same row, to the
-        # right) and the value underneath using the full pane width.
-        def field(row, caption):
-            ttk.Label(panel, text=caption, style="Muted.TLabel").grid(row=row, column=0, sticky="w")
-            val = ttk.Label(panel, style="Panel.TLabel", wraplength=340)
-            val.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(0, 8))
-            return val
+        def cap(row, text, col=0):
+            return tk.Label(panel, text=text, font=(mono, 8), bg=PANEL, fg=MUTED
+                            ).grid(row=row, column=col, sticky="w", **px)
 
-        def small(parent, text, cmd):
-            return ttk.Button(parent, text=text, style="Flat.TButton", width=6, command=cmd)
+        self.d_group = tk.Label(panel, font=(mono, 8), bg=PANEL, fg=MUTED)
+        self.d_group.grid(row=0, column=0, sticky="w", pady=(18, 0), **px)
+        self.d_title = tk.Label(panel, font=(self.sans_family, 26, "bold"), bg=PANEL, fg=INK,
+                                wraplength=380, justify="left", anchor="w")
+        self.d_title.grid(row=1, column=0, sticky="w", **px)
+        self.d_url = tk.Label(panel, font=(mono, 9, "underline"), bg=PANEL, fg=INK, anchor="w",
+                              wraplength=380, justify="left")
+        self.d_url.grid(row=2, column=0, sticky="w", pady=(2, 10), **px)
+        tk.Frame(panel, bg=INK, height=2).grid(row=3, column=0, sticky="ew", **px)
 
-        self.d_user = field(2, "USERNAME")
-        small(panel, "Copy", self.copy_username).grid(row=2, column=1, sticky="e")
-        self.d_pw = field(4, "PASSWORD")
-        pwb = ttk.Frame(panel, style="Panel.TFrame")
-        pwb.grid(row=4, column=1, sticky="e")
-        self.reveal_btn = small(pwb, "Show", self.toggle_reveal)
-        self.reveal_btn.pack(side="left")
-        small(pwb, "Copy", self.copy_password).pack(side="left")
-        self.d_strength = ttk.Label(panel, style="Muted.TLabel")
-        self.d_strength.grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        self.d_url = field(7, "WEBSITE")
-        ttk.Label(panel, text="ONE-TIME CODE", style="Muted.TLabel").grid(row=9, column=0, sticky="w")
-        small(panel, "Copy", self.copy_totp).grid(row=9, column=1, sticky="e")
-        self.d_totp = ttk.Label(panel, style="Code.Panel.TLabel")
-        self.d_totp.grid(row=10, column=0, columnspan=2, sticky="w")
+        cap(4, "USERNAME")
+        self.d_user = tk.Label(panel, font=(mono, 10), bg=PANEL, fg=INK, anchor="w",
+                               wraplength=380, justify="left")
+        self.d_user.grid(row=5, column=0, sticky="w", pady=(0, 10), **px)
+
+        cap(6, "PASSWORD  \u00b7  HOLD THE BAR TO READ")
+        # The password is a black bar. Holding the mouse button on it (or pressing
+        # Space while it has focus) reveals it; letting go covers it again.
+        self.d_pw = tk.Label(panel, text=HOLD_TEXT, bg=INK, fg=BG, anchor="e", padx=12, pady=9,
+                             font=(mono, 8, "bold"), cursor="hand2", takefocus=True,
+                             wraplength=380, justify="left", highlightthickness=1,
+                             highlightbackground=INK, highlightcolor=STAMP)
+        self.d_pw.grid(row=7, column=0, sticky="ew", pady=(3, 2), **px)
+        self.d_pw.bind("<ButtonPress-1>", self._hold_press)
+        self.d_pw.bind("<ButtonRelease-1>", self._hold_release)
+        self.d_pw.bind("<space>", lambda _e: self.toggle_reveal())
+        self.d_strength = tk.Label(panel, font=(mono, 8), bg=PANEL, fg=MUTED, anchor="w")
+        self.d_strength.grid(row=8, column=0, sticky="w", pady=(0, 8), **px)
+
+        self.d_totp_cap = tk.Frame(panel, bg=PANEL)
+        self.d_totp_cap.grid(row=9, column=0, sticky="ew", **px)
+        tk.Label(self.d_totp_cap, text="ONE-TIME CODE", font=(mono, 8), bg=PANEL, fg=MUTED
+                 ).pack(side="left")
+        ttk.Button(self.d_totp_cap, text="Copy", style="Flat.TButton", command=self.copy_totp
+                   ).pack(side="right")
+        self.d_totp = tk.Label(panel, font=(mono, 24), bg=PANEL, fg=INK, anchor="w")
+        self.d_totp.grid(row=10, column=0, sticky="w", **px)
         self.d_totp_bar = ttk.Progressbar(panel, maximum=30, mode="determinate")
-        self.d_totp_bar.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(2, 8))
-        self.d_notes_cap = ttk.Label(panel, text="NOTES", style="Muted.TLabel")
-        self.d_notes_cap.grid(row=12, column=0, sticky="w")
+        self.d_totp_bar.grid(row=11, column=0, sticky="ew", pady=(2, 10), **px)
+
+        self.d_notes_cap = tk.Label(panel, text="NOTES", font=(mono, 8), bg=PANEL, fg=MUTED)
+        self.d_notes_cap.grid(row=12, column=0, sticky="w", **px)
         self.d_notes = tk.Text(panel, height=4, width=30, wrap="word", relief="flat", bg=PANEL,
-                               highlightthickness=0, state="disabled", font=self.base_font)
-        self.d_notes.grid(row=13, column=0, columnspan=2, sticky="ew")
-        self.d_meta = ttk.Label(panel, style="Muted.TLabel")
-        self.d_meta.grid(row=14, column=0, columnspan=2, sticky="w", pady=(8, 8))
-        actions = ttk.Frame(panel, style="Panel.TFrame")
-        actions.grid(row=15, column=0, columnspan=2, sticky="w")
-        for text, cmd in (("Edit", self.edit_entry), ("History", self.open_history),
-                          ("Delete", self.delete_entry)):
-            ttk.Button(actions, text=text, width=8, command=cmd).pack(side="left", padx=(0, 6))
+                               fg=INK, highlightthickness=0, state="disabled",
+                               font=(mono, 9), bd=0, padx=0, pady=2)
+        self.d_notes.grid(row=13, column=0, sticky="ew", **px)
+        self.d_meta = tk.Label(panel, font=(mono, 8), bg=PANEL, fg=MUTED, anchor="w")
+        self.d_meta.grid(row=14, column=0, sticky="w", pady=(6, 10), **px)
+
+        row = tk.Frame(panel, bg=PANEL)
+        row.grid(row=15, column=0, sticky="ew", **px)
+        ttk.Button(row, text="COPY PASSWORD", style="Accent.TButton",
+                   command=self.copy_password).pack(side="left")
+        ttk.Button(row, text="COPY USER", command=self.copy_username).pack(side="left", padx=6)
+        ttk.Button(row, text="EDIT", command=self.edit_entry).pack(side="left")
+        links = tk.Frame(panel, bg=PANEL)
+        links.grid(row=16, column=0, sticky="w", pady=(6, 0), padx=16)
+        ttk.Button(links, text="History", style="Flat.TButton", command=self.open_history
+                   ).pack(side="left")
+        ttk.Button(links, text="Delete", style="Flat.TButton", command=self.delete_entry
+                   ).pack(side="left")
 
     # --------------------------------------------------------- list logic --
 
@@ -1289,11 +1447,13 @@ class App:
         if not self.session:
             return
         keep = select or (self.current["id"] if self.current else None)
+        n = len(self.session.vault.entries)
+        self.header_var.set(f"personal file \u00b7 {n} entr{'y' if n == 1 else 'ies'}")
         hits = self.session.vault.search(self.search_var.get(), self.group_filter)
         self.tree.delete(*self.tree.get_children())
         for e in hits:
             self.tree.insert("", "end", iid=e["id"], text=shown(e["title"]),
-                             values=(shown(e["username"]), shown(e.get("group", ""))))
+                             values=(redaction_bar(e["id"]),))
         if keep and self.tree.exists(keep):
             self.tree.selection_set(keep)
             self.tree.see(keep)
@@ -1324,9 +1484,9 @@ class App:
         self.d["empty"].grid_forget()
         self.d["panel"].grid(row=0, column=0, sticky="nsew")
         self.d_title.config(text=shown(e["title"]))
-        self.d_group.config(text=shown(e.get("group", "")) or "No folder")
+        self.d_group.config(text="ENTRY \u00b7 " + (shown(e.get("group", "")).upper() or "NO FOLDER"))
         self.d_user.config(text=shown(e["username"]) or "—")
-        self.d_pw.config(text="••••••••••••" if e["password"] else "—", font=self.base_font)
+        self._paint_pw(False)
         bits = generator.estimate_bits(e["password"])
         if e["password"]:
             label = generator.strength_label(bits)
@@ -1339,10 +1499,10 @@ class App:
         self.d_notes.delete("1.0", "end")
         self.d_notes.insert("1.0", shown_multiline(e["notes"]) or "—")
         self.d_notes.config(state="disabled")
-        self.d_meta.config(text="Modified " + time.strftime("%Y-%m-%d %H:%M",
+        self.d_meta.config(text="MODIFIED " + time.strftime("%Y-%m-%d %H:%M",
                                                             time.localtime(e["modified"])))
         has_totp = bool(e.get("totp"))
-        for w in (self.d_totp, self.d_totp_bar):
+        for w in (self.d_totp_cap, self.d_totp, self.d_totp_bar):
             (w.grid if has_totp else w.grid_remove)()
         self._refresh_totp()
 
@@ -1359,24 +1519,45 @@ class App:
         self.d_totp.config(text=f"{code[:len(code) // 2]} {code[len(code) // 2:]}")
         self.d_totp_bar.config(maximum=period, value=left)
 
+    def _paint_pw(self, show):
+        """Draw the password bar: black with 'HOLD TO READ', or the password itself."""
+        pw = self.current["password"] if self.current else ""
+        mono = self.mono_family
+        if show and pw:
+            self.d_pw.config(text=shown(pw), bg=FIELD, fg=INK, anchor="w", font=(mono, 11))
+        elif pw:
+            self.d_pw.config(text=HOLD_TEXT, bg=INK, fg=BG, anchor="e", font=(mono, 8, "bold"))
+        else:
+            self.d_pw.config(text="—", bg=PANEL, fg=MUTED, anchor="w", font=(mono, 11))
+
     def toggle_reveal(self):
         if self.revealed:
             self._hide_password()
         elif self.current and self.current["password"]:
             self.revealed = True
-            self.d_pw.config(text=shown(self.current["password"]), font=self.mono)
-            self.reveal_btn.config(text="Hide")
+            self._paint_pw(True)
             self.reveal_deadline = time.monotonic() + REVEAL_SECONDS
+
+    def _hold_press(self, _e=None):
+        self._holding = True
+        if not self.revealed:
+            self.toggle_reveal()
+        return "break"
+
+    def _hold_release(self, _e=None):
+        if getattr(self, "_holding", False):
+            self._holding = False
+            if self.revealed:
+                self._hide_password()
+        return "break"
 
     def _hide_password(self, reset_only=False):
         self.revealed = False
+        self._holding = False
         self.reveal_deadline = None
         if not reset_only and self.current:
-            self.d_pw.config(text="••••••••••••" if self.current["password"] else "—",
-                             font=self.base_font)
-        if hasattr(self, "reveal_btn"):
             try:
-                self.reveal_btn.config(text="Show")
+                self._paint_pw(False)
             except tk.TclError:
                 pass
 
@@ -1485,6 +1666,11 @@ class App:
 
     def _refresh_status(self, seconds_to_lock):
         try:
+            total = max(1, self.autolock_min.get() * 60)
+            self.seal_var.set(mmss(seconds_to_lock))
+            self.seal_bar.config(maximum=total, value=min(total, seconds_to_lock))
+            n = self.autolock_min.get()
+            self.autoseal_var.set(f"Auto-seal {n} min")
             self.lock_var.set(f"Auto-lock in {mmss(seconds_to_lock)}")
             if self.clip_deadline:
                 left = max(0, int(self.clip_deadline - time.monotonic()))
