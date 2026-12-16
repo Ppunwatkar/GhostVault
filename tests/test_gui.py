@@ -40,7 +40,8 @@ def app(vault_path, monkeypatch):
         root = tk.Tk()
     except tk.TclError:
         pytest.skip("no display available")
-    saved = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT)}
+    sigs = [getattr(signal, n) for n in ("SIGHUP", "SIGTERM", "SIGQUIT") if hasattr(signal, n)]
+    saved = {s: signal.getsignal(s) for s in sigs}
     shown_errors = []
     monkeypatch.setattr(gui.messagebox, "showerror", lambda *a, **k: shown_errors.append(a))
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)

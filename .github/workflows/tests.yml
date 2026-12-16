@@ -26,4 +26,4 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get install -y xvfb python3-tk && xvfb-run -a python -m pytest -q --timeout=120
       - if: runner.os != 'Linux'
-        run: python -m pytest -v -ra --timeout=60
+        run: python -m pytest -ra --tb=short --timeout=60

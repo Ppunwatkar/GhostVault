@@ -97,6 +97,7 @@ def test_saves_keep_a_hidden_vault_hidden_and_in_place(vault, tmp_path):
     assert [e["title"] for e in Session.open(new, REAL).vault.entries] == ["bank"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="simulates macOS")
 def test_macos_hidden_flag_is_copied_to_the_replacement_file(vault, monkeypatch):
     """Simulated macOS (the real chflags/st_flags don't exist on this Linux box):
     a save swaps in a new file, which must receive the old file's hidden flag."""

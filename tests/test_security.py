@@ -174,6 +174,7 @@ def test_fuzz_bit_flips_never_crash_or_corrupt(vault_file):
 
 # F9: secure terminal and process hardening (run as real processes) ----------
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows reads passwords from the console, not stdin")
 def test_F9_refuses_to_echo_password_without_terminal(vault_file):
     r = subprocess.run([sys.executable, "-m", "ghostvault", "open", vault_file],
                        cwd=ROOT, input="real master passphrase\n",
