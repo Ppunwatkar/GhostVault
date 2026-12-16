@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.6.0 (beta)
+- New "Redacted" interface: paper and ink look, secrets shown as black bars,
+  hold-to-read password, seal countdown, SEALED stamp on the unlock screen.
+- Standalone Windows .exe and macOS app built by GitHub Actions.
+- MIT license.
+
+## 0.5.1
+- Penetration-test fixes (symlinked vaults, damaged-data handling, share
+  parsing limits, backup-name checks, duration parsing).
+
+## 0.5
+- Hide the vault file from folder views; custom auto-lock time.
+
+## 0.4
+- Shamir recovery kit (3-of-5 shares of the master password); verified backups.
+
+## 0.3
+- Desktop window, one-time codes (TOTP), passphrase generator, health report.

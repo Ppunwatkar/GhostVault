@@ -4,6 +4,13 @@ An offline, single-file password vault built to fix what most vaults lack:
 **plausible deniability (decoy vaults)** and **fully encrypted metadata**.
 There is no cloud, no network code, and no account.
 
+## Download (no Python needed)
+
+Get the latest app from the **Releases** page: `GhostVault-Windows.exe` for
+Windows, or `GhostVault-macOS.zip` for Mac. Check its `.sha256` file first. The
+apps are unsigned, so Windows or macOS will warn you (see the release notes).
+It is a beta: keep another vault as a backup until 1.0.
+
 ## Quick start
 
 Install it, then always use the installed `ghostvault` command. It's
