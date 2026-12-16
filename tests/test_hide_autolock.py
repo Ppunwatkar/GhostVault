@@ -163,3 +163,23 @@ def test_init_hide_flag(tmp_path):
     c.expect("decoy"); c.sendline("n")
     c.expect(pexpect.EOF)
     assert os.listdir(tmp_path) == [".x.bin"]
+
+
+def test_windows_missing_file_is_not_reported_hidden(monkeypatch, tmp_path):
+    """ctypes hands back GetFileAttributesW's 'invalid' result as -1. Treating that as
+    'every attribute set' made every NEW file (e.g. a backup) hidden on Windows."""
+    import ctypes
+    import types
+    calls = []
+
+    def fake_get(path):
+        return -1                                  # what a missing file returns
+
+    k32 = types.SimpleNamespace(GetFileAttributesW=fake_get,
+                                SetFileAttributesW=lambda p, a: calls.append((p, a)) or 1)
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=k32), raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    missing = str(tmp_path / "nope.dat")
+    assert hidefile.is_hidden(missing) is False
+    hidefile.carry_over(missing, str(tmp_path / "new.dat"))    # must not hide the new file
+    assert calls == []

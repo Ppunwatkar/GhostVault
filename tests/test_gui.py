@@ -234,7 +234,17 @@ def test_delete_entry(app, vault_path):
 
 # ------------------------------------------------- locking and clipboard ---
 
+def _need_clipboard(app):
+    """Some machines (e.g. a CI Windows service session) have no usable clipboard."""
+    app._tk_clip_set("probe-123")
+    app.root.update()
+    if app._tk_clip_get() != "probe-123":
+        pytest.skip("no working clipboard on this machine")
+    app._tk_clip_set("")
+
+
 def test_lock_wipes_screen_clipboard_and_session(app, vault_path):
+    _need_clipboard(app)
     app.unlock_with(vault_path, REAL)
     app.commit_entry(fields(title="UniqueTitle9731", username="uniqueuser77",
                             password="UniquePassw0rd!!42", notes="uniquenote55"))
@@ -268,6 +278,7 @@ def test_lock_also_destroys_open_dialogs(app, vault_path):
 
 
 def test_clipboard_clears_when_deadline_passes(app, vault_path):
+    _need_clipboard(app)
     app.unlock_with(vault_path, REAL)
     app.commit_entry(fields(title="x", password="clipboard-secret-1"))
     app.root.update()

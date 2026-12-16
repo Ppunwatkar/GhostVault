@@ -5,6 +5,7 @@
   hold-to-read password, seal countdown, SEALED stamp on the unlock screen.
 - Standalone Windows .exe and macOS app built by GitHub Actions.
 - MIT license.
+- Fix: on Windows new backup files were created hidden (and so could not be rewritten).
 - Fix: saving failed on Windows ("Access is denied") because the vault file was kept open while being replaced. Found by the new Windows test run.
 
 ## 0.5.1

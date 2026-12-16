@@ -26,7 +26,10 @@ class HideError(Exception):
 
 def _win_attrs(path):
     import ctypes
-    attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+    # ctypes returns a signed int by default, so "invalid" arrives as -1, not
+    # 0xFFFFFFFF. Mask it, or a missing file would look like it has every
+    # attribute set (hidden included).
+    attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path)) & 0xFFFFFFFF
     return None if attrs == _WIN_INVALID else attrs
 
 
