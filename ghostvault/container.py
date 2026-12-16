@@ -113,20 +113,24 @@ def read_bytes(path: str) -> bytes:
 @contextlib.contextmanager
 def _locked(path: str):
     """Exclusive lock for a read-modify-write cycle, so two programs saving at
-    the same moment cannot overwrite each other's slots. On POSIX we lock the
-    file itself and re-check that the path still points at the file we locked
-    (an earlier writer may have atomically replaced it). On Windows the
-    optimistic check in write_slot still prevents silent overwrites."""
+    the same moment cannot overwrite each other's slots. Yields the vault's
+    current bytes (one consistent snapshot).
+
+    POSIX: we lock the file itself and re-check that the path still points at
+    the file we locked (an earlier writer may have atomically replaced it); the
+    lock is held while the caller writes.
+    Windows: there is no flock, and an open file cannot be replaced, so the file
+    is read and CLOSED before the caller writes. The optimistic check in
+    write_slot still prevents silent overwrites."""
     if fcntl is None:
-        with open(path, "rb") as f:
-            yield f
+        yield read_bytes(path)
         return
     while True:
         f = open(path, "rb")
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             if os.fstat(f.fileno()).st_ino == os.stat(path).st_ino:
-                yield f
+                yield _read_fd(f)
                 return
         finally:
             f.close()            # closing releases the lock
@@ -223,8 +227,8 @@ def write_slot(path: str, index: int, key: bytes, payload: bytes,
     their changes. Returns the new slot blob."""
     padded = _pad(payload)                       # fail early if too big
     try:
-        with _locked(path) as f:
-            salt, slots = _split(_read_fd(f))    # fresh read under the lock
+        with _locked(path) as current:
+            salt, slots = _split(current)        # fresh read under the lock
             if expected is not None and slots[index] != expected:
                 raise ConcurrentModification(
                     "This vault was changed by another window since you opened it. "

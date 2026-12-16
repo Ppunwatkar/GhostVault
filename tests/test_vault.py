@@ -156,3 +156,28 @@ def test_generator():
     assert len(pw) == 24 and any(c.isupper() for c in pw) and any(c.isdigit() for c in pw)
     with pytest.raises(ValueError):
         generate_password(8)
+
+
+def test_saving_works_without_flock_and_leaves_no_file_open(tmp_path, monkeypatch):
+    """Windows has no fcntl, and an open file cannot be replaced there. Saving must
+    read the vault, close it, and only then swap the new file in."""
+    from ghostvault import container
+    monkeypatch.setattr(container, "fcntl", None)
+    real_replace, open_during_replace = os.replace, []
+
+    def spy(src, dst):
+        # nothing of ours may still hold the destination open at this moment
+        import gc
+        gc.collect()
+        open_during_replace.append(sorted(
+            f for f in os.listdir("/proc/self/fd") if os.path.realpath(f"/proc/self/fd/{f}") == os.path.realpath(dst)
+        ) if os.path.isdir("/proc/self/fd") else [])
+        return real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", spy)
+    p = str(tmp_path / "v.bin")
+    container.create_empty(p)
+    create_vault(p, "pw-one")
+    s = Session.open(p, "pw-one")
+    s.vault.add("t", "u", "p")
+    s.save()
+    assert open_during_replace and all(not fds for fds in open_during_replace)
