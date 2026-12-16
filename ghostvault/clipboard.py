@@ -9,6 +9,7 @@
 
 import sys
 import threading
+import time
 
 try:
     import pyperclip
@@ -54,19 +55,38 @@ def _win_set(text):
         if not user32.SetClipboardData(fmt, h):
             raise ClipboardUnavailable("SetClipboardData failed")
 
-    if not user32.OpenClipboard(None):
-        raise ClipboardUnavailable("Could not open the clipboard")
+    # Windows refuses SetClipboardData when the clipboard is opened with no owner
+    # window (OpenClipboard(NULL) + EmptyClipboard leaves the owner NULL). So give
+    # it a small hidden window of our own for the moment of copying.
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+    if not owner:
+        raise ClipboardUnavailable("Could not create a window to own the clipboard")
     try:
-        user32.EmptyClipboard()
-        if text:
-            put(CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
-            zero = (0).to_bytes(4, "little")
-            reg = user32.RegisterClipboardFormatW
-            put(reg("ExcludeClipboardContentFromMonitorProcessing"), zero)
-            put(reg("CanIncludeInClipboardHistory"), zero)
-            put(reg("CanUploadToCloudClipboard"), zero)
+        for _ in range(20):                       # another program may hold it briefly
+            if user32.OpenClipboard(owner):
+                break
+            time.sleep(0.05)
+        else:
+            raise ClipboardUnavailable("Could not open the clipboard")
+        try:
+            user32.EmptyClipboard()
+            if text:
+                put(CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
+                zero = (0).to_bytes(4, "little")
+                reg = user32.RegisterClipboardFormatW
+                put(reg("ExcludeClipboardContentFromMonitorProcessing"), zero)
+                put(reg("CanIncludeInClipboardHistory"), zero)
+                put(reg("CanUploadToCloudClipboard"), zero)
+        finally:
+            user32.CloseClipboard()
     finally:
-        user32.CloseClipboard()
+        user32.DestroyWindow(owner)
 
 
 _backend = None     # (setter, getter) supplied by a GUI toolkit, if any

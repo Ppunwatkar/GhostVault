@@ -250,6 +250,7 @@ def test_lock_wipes_screen_clipboard_and_session(app, vault_path):
                             password="UniquePassw0rd!!42", notes="uniquenote55"))
     app.root.update()
     app.copy_password()
+    assert not app.errors, app.errors                 # e.g. "Could not use the clipboard: ..."
     assert app._tk_clip_get() == "UniquePassw0rd!!42"
     app.toggle_reveal()
     assert "UniquePassw0rd!!42" in screen_text(app.root)
@@ -283,6 +284,7 @@ def test_clipboard_clears_when_deadline_passes(app, vault_path):
     app.commit_entry(fields(title="x", password="clipboard-secret-1"))
     app.root.update()
     app.copy_password()
+    assert not app.errors, app.errors
     assert app._tk_clip_get() == "clipboard-secret-1"
     app.clip_deadline = time.monotonic() - 1
     app._tick()
