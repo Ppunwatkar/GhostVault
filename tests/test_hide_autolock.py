@@ -151,6 +151,8 @@ def test_cli_hide_and_unhide_commands(vault, tmp_path):
 def test_init_hide_flag(tmp_path):
     if sys.platform == "win32":
         pytest.skip("POSIX naming")
+    if sys.platform == "win32":
+        pytest.skip("pexpect needs a POSIX terminal")
     pexpect = pytest.importorskip("pexpect")
     path = str(tmp_path / "x.bin")
     c = pexpect.spawn(sys.executable, ["-m", "ghostvault", "init", path, "--hide"],

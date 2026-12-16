@@ -194,6 +194,8 @@ def test_F9_process_not_dumpable_after_hardening():
 
 
 def test_F10_terminal_close_triggers_cleanup(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("pexpect needs a POSIX terminal")
     pexpect = pytest.importorskip("pexpect")
     path = str(tmp_path / "v.bin")
     container.create_empty(path)
