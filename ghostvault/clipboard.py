@@ -89,6 +89,42 @@ def _win_set(text):
         user32.DestroyWindow(owner)
 
 
+def _win_get():
+    """The text currently on the Windows clipboard ('' if none). Read natively
+    because the data was written natively; a toolkit's own reader can miss it."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    for _ in range(20):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        raise ClipboardUnavailable("Could not open the clipboard")
+    try:
+        handle = user32.GetClipboardData(13)             # CF_UNICODETEXT
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
 _backend = None     # (setter, getter) supplied by a GUI toolkit, if any
 
 
@@ -118,6 +154,8 @@ def _set(text):
 
 def _get():
     try:
+        if sys.platform == "win32":
+            return _win_get()
         if _backend is not None:
             return _backend[1]()
         if pyperclip is None:

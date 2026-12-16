@@ -251,7 +251,7 @@ def test_lock_wipes_screen_clipboard_and_session(app, vault_path):
     app.root.update()
     app.copy_password()
     assert not app.errors, app.errors                 # e.g. "Could not use the clipboard: ..."
-    assert app._tk_clip_get() == "UniquePassw0rd!!42"
+    assert clipboard._get() == "UniquePassw0rd!!42"
     app.toggle_reveal()
     assert "UniquePassw0rd!!42" in screen_text(app.root)
     app.lock()
@@ -259,7 +259,7 @@ def test_lock_wipes_screen_clipboard_and_session(app, vault_path):
     text = screen_text(app.root)
     for secret in ("UniqueTitle9731", "uniqueuser77", "UniquePassw0rd!!42", "uniquenote55"):
         assert secret not in text
-    assert app._tk_clip_get() == ""
+    assert clipboard._get() == ""
     assert app.session is None and app.current is None
 
 
@@ -285,10 +285,10 @@ def test_clipboard_clears_when_deadline_passes(app, vault_path):
     app.root.update()
     app.copy_password()
     assert not app.errors, app.errors
-    assert app._tk_clip_get() == "clipboard-secret-1"
+    assert clipboard._get() == "clipboard-secret-1"
     app.clip_deadline = time.monotonic() - 1
     app._tick()
-    assert app._tk_clip_get() == ""
+    assert clipboard._get() == ""
 
 
 def test_clipboard_not_wiped_if_user_copied_something_else(app, vault_path):
@@ -299,7 +299,7 @@ def test_clipboard_not_wiped_if_user_copied_something_else(app, vault_path):
     app._tk_clip_set("something the user copied later")
     app.clip_deadline = time.monotonic() - 1
     app._tick()
-    assert app._tk_clip_get() == "something the user copied later"
+    assert clipboard._get() == "something the user copied later"
 
 
 def test_idle_autolock(app, vault_path):
